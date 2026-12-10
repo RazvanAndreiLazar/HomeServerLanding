@@ -12,8 +12,9 @@
 #   4. creates the data folders, checks that port 53 is free and that a container can reach Authelia
 #   5. starts AdGuard and oauth2-proxy
 #   6. on the first run: completes AdGuard's setup wizard through its API (web interface on port
-#      3000, DNS on port 53) and removes the wizard's user, so oauth2-proxy is the only login
-# The Tailscale Service, AdGuard's settings and pointing devices at it are separate steps (see ../README.md).
+#      3000, DNS on port 53) and removes the wizard's user, so oauth2-proxy is the only login,
+#      then applies the settings and blocklists (configure.sh)
+# The Tailscale Service and pointing devices at AdGuard are separate steps (see ../README.md).
 set -euo pipefail
 
 app="$(cd "$(dirname "$0")/.." && pwd)"
@@ -205,6 +206,8 @@ if ! sudo test -s "$conf_file"; then
     fi
     sudo docker compose up -d adguard
     echo "ok      AdGuard's own login is off (users: [] in AdGuardHome.yaml)"
+    # Settings and blocklists. First run only, so later changes in the web interface are kept.
+    "$app/scripts/configure.sh"
 elif ! sudo grep -qx 'users: \[\]' "$conf_file"; then
     echo "note    AdGuard's own login is on (users: in $conf_file), so admins log in twice"
 fi

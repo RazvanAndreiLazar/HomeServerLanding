@@ -71,7 +71,7 @@ The script
 5. starts AdGuard and oauth2-proxy,
 6. on the first run, completes AdGuard's setup wizard through its API (web interface on port 3000,
    DNS on port 53, all addresses) and then removes the user the wizard requires, which turns
-   AdGuard's own login off.
+   AdGuard's own login off, then applies the settings and blocklists of step 4.
 
 Running it again reuses `.env`, the digest and AdGuard's settings. To check Authelia:
 `cd gateway && sudo docker compose logs --tail=20 authelia` should end with "Startup complete".
@@ -89,7 +89,19 @@ sudo tailscale serve status
 
 If the service shows "Pending approval" in the admin console, approve it once.
 
-## 4. Settings in the web interface
+## 4. Settings and blocklists
+
+`setup.sh` applies these on the first run through `scripts/configure.sh` (upstream, fallback,
+DNSSEC, caching, both retention times, client IP anonymization, and the blocklists and DNS rewrites
+listed at the top of the script). The rest are AdGuard's defaults or optional. To apply them to an existing install, or
+after editing the values at the top of the script:
+
+```bash
+./scripts/configure.sh
+```
+
+It overwrites those settings, including changes made in the web interface, and never removes a
+list or rewrite. To check or change things by hand:
 
 Open `https://<ADGUARD_HOST>/` as an admin. You go through the gateway login page (or straight in
 when already logged in on the landing page) and land on AdGuard's dashboard.
