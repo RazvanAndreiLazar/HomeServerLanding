@@ -1,0 +1,19 @@
+# apps/beszel/docker-compose.smart.yml
+# Optional, on top of docker-compose.yml: the disks' S.M.A.R.T. data in Beszel (health, temperature
+# and attributes per disk, with history). Turned on by COMPOSE_FILE in .env (see .env.example).
+# Disk alerts come from disk-health (../../disk-health); Beszel itself only notifies when a disk's
+# overall health turns to failed.
+
+services:
+  beszel-agent:
+    image: henrygd/beszel-agent:0.21.0-alpine   # same version as the hub; this variant has smartctl
+    cap_add:
+      - SYS_RAWIO                               # SMART commands to SATA disks (NVMe would also need SYS_ADMIN)
+    devices:
+      # Each disk by its serial (the sdX letters change between boots), at a fixed name inside the
+      # agent; read access is enough for smartctl.
+      - ${BESZEL_SMART_SYSTEM_DISK:?set BESZEL_SMART_SYSTEM_DISK in .env}:/dev/sda:r
+      - ${BESZEL_SMART_DATA_DISK:?set BESZEL_SMART_DATA_DISK in .env}:/dev/sdb:r
+      - ${BESZEL_SMART_BACKUP_DISK:?set BESZEL_SMART_BACKUP_DISK in .env}:/dev/sdc:r
+    environment:
+      SMART_DEVICES: /dev/sda:sat,/dev/sdb:sat,/dev/sdc:sat
