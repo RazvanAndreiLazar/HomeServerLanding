@@ -41,6 +41,8 @@ web/                    everything here is public
   apps.json             the app list (tiles, logout URLs)
   assets/               theme.css (shared look), common.js, page scripts
 apps/<app>/README.md    per-app setup (Tailscale Service, OIDC client, app settings)
+backup/                 nightly backup to the backup disk (restic, systemd timer)
+disk-health/            SMART, self-tests and Btrfs scrubs of every disk, reported to Uptime Kuma
 docs/                   setup guide, adding an app, decisions and open items
 ```
 
@@ -53,6 +55,7 @@ Not committed, created on the server: `gateway/.env`, `gateway/authelia/secrets/
 - [Adding an app](docs/adding-an-app.md): path-routed or own address with single sign-on
 - [Decisions and open items](docs/decisions.md)
 - [Monitoring](docs/monitoring.md): monitors and alerts in Uptime Kuma and Beszel
+- [Backup](backup/README.md) and [disk health](disk-health/README.md): the server's data and disks
 - Apps: [Immich](apps/immich/README.md), [OpenCloud](apps/opencloud/README.md),
   [Uptime Kuma](apps/kuma/README.md), [Beszel](apps/beszel/README.md),
   [AdGuard Home](apps/adguard/README.md), [code-server](apps/code-server/README.md),

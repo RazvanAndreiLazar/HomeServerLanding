@@ -1,0 +1,12 @@
+[Unit]
+Description=Btrfs scrub of %f
+Documentation=file:///usr/local/sbin/disk-health
+RequiresMountsFor=%f
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Waits for a running backup, scrubs at most SCRUB_LIMIT per second, then runs the daily check
+ExecStart=/usr/local/sbin/disk-health scrub %f
+Nice=10

@@ -1,0 +1,448 @@
+{
+ "json_format_version": [
+  1,
+  0
+ ],
+ "smartctl": {
+  "version": [
+   7,
+   4
+  ],
+  "svn_revision": "5530",
+  "argv": [
+   "smartctl",
+   "-j",
+   "-x",
+   "/dev/sdb"
+  ],
+  "exit_status": 0
+ },
+ "device": {
+  "name": "/dev/sda",
+  "info_name": "/dev/sda [SAT]",
+  "type": "sat",
+  "protocol": "ATA"
+ },
+ "model_name": "KINGSTON SV300S37A120G",
+ "serial_number": "TESTSSD1",
+ "firmware_version": "583ABBF0",
+ "user_capacity": {
+  "blocks": 7814037168,
+  "bytes": 4000787030016
+ },
+ "rotation_rate": 0,
+ "smart_support": {
+  "available": true,
+  "enabled": true
+ },
+ "smart_status": {
+  "passed": true
+ },
+ "ata_smart_data": {
+  "offline_data_collection": {
+   "status": {
+    "value": 130,
+    "string": "was completed without error",
+    "passed": true
+   }
+  },
+  "self_test": {
+   "status": {
+    "value": 0,
+    "string": "completed without error",
+    "passed": true
+   },
+   "polling_minutes": {
+    "short": 1,
+    "extended": 460,
+    "conveyance": 2
+   }
+  }
+ },
+ "ata_smart_attributes": {
+  "revision": 10,
+  "table": [
+   {
+    "id": 1,
+    "name": "Raw_Read_Error_Rate",
+    "value": 95,
+    "worst": 95,
+    "thresh": 50,
+    "when_failed": "",
+    "flags": {
+     "string": "-O--CK ",
+     "prefailure": false,
+     "updated_online": true,
+     "performance": false,
+     "error_rate": false,
+     "event_count": true,
+     "auto_keep": true
+    },
+    "raw": {
+     "value": 7682049,
+     "string": "0/7682049"
+    }
+   },
+   {
+    "id": 5,
+    "name": "Retired_Block_Count",
+    "value": 100,
+    "worst": 100,
+    "thresh": 3,
+    "when_failed": "",
+    "flags": {
+     "string": "PO--CK ",
+     "prefailure": true,
+     "updated_online": true,
+     "performance": false,
+     "error_rate": false,
+     "event_count": true,
+     "auto_keep": true
+    },
+    "raw": {
+     "value": 0,
+     "string": "0"
+    }
+   },
+   {
+    "id": 9,
+    "name": "Power_On_Hours_and_Msec",
+    "value": 88,
+    "worst": 88,
+    "thresh": 0,
+    "when_failed": "",
+    "flags": {
+     "string": "-O--CK ",
+     "prefailure": false,
+     "updated_online": true,
+     "performance": false,
+     "error_rate": false,
+     "event_count": true,
+     "auto_keep": true
+    },
+    "raw": {
+     "value": 10766,
+     "string": "10766h+41m+36.630s"
+    }
+   },
+   {
+    "id": 12,
+    "name": "Power_Cycle_Count",
+    "value": 98,
+    "worst": 98,
+    "thresh": 0,
+    "when_failed": "",
+    "flags": {
+     "string": "-O--CK ",
+     "prefailure": false,
+     "updated_online": true,
+     "performance": false,
+     "error_rate": false,
+     "event_count": true,
+     "auto_keep": true
+    },
+    "raw": {
+     "value": 2943,
+     "string": "2943"
+    }
+   },
+   {
+    "id": 171,
+    "name": "Program_Fail_Count",
+    "value": 100,
+    "worst": 100,
+    "thresh": 0,
+    "when_failed": "",
+    "flags": {
+     "string": "-O-R-- ",
+     "prefailure": false,
+     "updated_online": true,
+     "performance": false,
+     "error_rate": true,
+     "event_count": false,
+     "auto_keep": false
+    },
+    "raw": {
+     "value": 0,
+     "string": "0"
+    }
+   },
+   {
+    "id": 172,
+    "name": "Erase_Fail_Count",
+    "value": 100,
+    "worst": 100,
+    "thresh": 0,
+    "when_failed": "",
+    "flags": {
+     "string": "-O--CK ",
+     "prefailure": false,
+     "updated_online": true,
+     "performance": false,
+     "error_rate": false,
+     "event_count": true,
+     "auto_keep": true
+    },
+    "raw": {
+     "value": 0,
+     "string": "0"
+    }
+   },
+   {
+    "id": 174,
+    "name": "Unexpect_Power_Loss_Ct",
+    "value": 0,
+    "worst": 0,
+    "thresh": 0,
+    "when_failed": "",
+    "flags": {
+     "string": "----CK ",
+     "prefailure": false,
+     "updated_online": false,
+     "performance": false,
+     "error_rate": false,
+     "event_count": true,
+     "auto_keep": true
+    },
+    "raw": {
+     "value": 239,
+     "string": "239"
+    }
+   },
+   {
+    "id": 187,
+    "name": "Reported_Uncorrect",
+    "value": 100,
+    "worst": 100,
+    "thresh": 0,
+    "when_failed": "",
+    "flags": {
+     "string": "-O--C- ",
+     "prefailure": false,
+     "updated_online": true,
+     "performance": false,
+     "error_rate": false,
+     "event_count": true,
+     "auto_keep": false
+    },
+    "raw": {
+     "value": 0,
+     "string": "0"
+    }
+   },
+   {
+    "id": 194,
+    "name": "Temperature_Celsius",
+    "value": 28,
+    "worst": 50,
+    "thresh": 0,
+    "when_failed": "",
+    "flags": {
+     "string": "-O---K ",
+     "prefailure": false,
+     "updated_online": true,
+     "performance": false,
+     "error_rate": false,
+     "event_count": false,
+     "auto_keep": true
+    },
+    "raw": {
+     "value": 28,
+     "string": "28 (Min/Max 15/50)"
+    }
+   },
+   {
+    "id": 196,
+    "name": "Reallocated_Event_Count",
+    "value": 100,
+    "worst": 100,
+    "thresh": 3,
+    "when_failed": "",
+    "flags": {
+     "string": "PO--CK ",
+     "prefailure": true,
+     "updated_online": true,
+     "performance": false,
+     "error_rate": false,
+     "event_count": true,
+     "auto_keep": true
+    },
+    "raw": {
+     "value": 0,
+     "string": "0"
+    }
+   },
+   {
+    "id": 230,
+    "name": "Life_Curve_Status",
+    "value": 100,
+    "worst": 100,
+    "thresh": 0,
+    "when_failed": "",
+    "flags": {
+     "string": "PO--C- ",
+     "prefailure": true,
+     "updated_online": true,
+     "performance": false,
+     "error_rate": false,
+     "event_count": true,
+     "auto_keep": false
+    },
+    "raw": {
+     "value": 100,
+     "string": "100"
+    }
+   },
+   {
+    "id": 231,
+    "name": "SSD_Life_Left",
+    "value": 97,
+    "worst": 97,
+    "thresh": 11,
+    "when_failed": "",
+    "flags": {
+     "string": "------ ",
+     "prefailure": false,
+     "updated_online": false,
+     "performance": false,
+     "error_rate": false,
+     "event_count": false,
+     "auto_keep": false
+    },
+    "raw": {
+     "value": 1,
+     "string": "1"
+    }
+   },
+   {
+    "id": 241,
+    "name": "Lifetime_Writes_GiB",
+    "value": 0,
+    "worst": 0,
+    "thresh": 0,
+    "when_failed": "",
+    "flags": {
+     "string": "-O--CK ",
+     "prefailure": false,
+     "updated_online": true,
+     "performance": false,
+     "error_rate": false,
+     "event_count": true,
+     "auto_keep": true
+    },
+    "raw": {
+     "value": 10343,
+     "string": "10343"
+    }
+   }
+  ]
+ },
+ "power_on_time": {
+  "hours": 10766
+ },
+ "power_cycle_count": 2943,
+ "temperature": {
+  "current": 28
+ },
+ "ata_smart_self_test_log": {
+  "extended": {
+   "revision": 1,
+   "sectors": 1,
+   "count": 2,
+   "table": [
+    {
+     "type": {
+      "value": 2,
+      "string": "Extended offline"
+     },
+     "status": {
+      "value": 0,
+      "string": "Completed without error",
+      "passed": true
+     },
+     "lifetime_hours": 10760
+    },
+    {
+     "type": {
+      "value": 2,
+      "string": "Extended offline"
+     },
+     "status": {
+      "value": 33,
+      "string": "Interrupted (host reset)"
+     },
+     "lifetime_hours": 10760
+    }
+   ]
+  }
+ },
+ "ata_device_statistics": {
+  "pages": [
+   {
+    "number": 1,
+    "name": "General Statistics",
+    "revision": 1,
+    "table": [
+     {
+      "offset": 8,
+      "name": "Lifetime Power-On Resets",
+      "size": 4,
+      "value": 2943,
+      "flags": {
+       "value": 192,
+       "string": "---",
+       "valid": true
+      }
+     },
+     {
+      "offset": 16,
+      "name": "Power-on Hours",
+      "size": 4,
+      "value": 10766,
+      "flags": {
+       "value": 192,
+       "string": "---",
+       "valid": true
+      }
+     }
+    ]
+   },
+   {
+    "number": 4,
+    "name": "General Errors Statistics",
+    "revision": 1,
+    "table": [
+     {
+      "offset": 8,
+      "name": "Number of Reported Uncorrectable Errors",
+      "size": 4,
+      "value": 424,
+      "flags": {
+       "value": 192,
+       "string": "---",
+       "valid": true
+      }
+     }
+    ]
+   },
+   {
+    "number": 7,
+    "name": "Solid State Device Statistics",
+    "revision": 1,
+    "table": [
+     {
+      "offset": 8,
+      "name": "Percentage Used Endurance Indicator",
+      "size": 4,
+      "value": 4,
+      "flags": {
+       "value": 192,
+       "string": "---",
+       "valid": true
+      }
+     }
+    ]
+   }
+  ]
+ }
+}

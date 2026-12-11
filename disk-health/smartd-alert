@@ -1,0 +1,4 @@
+#!/bin/sh
+# smartd runs this (-M exec in /etc/smartd.conf) when it finds a problem; the details are in its
+# SMARTD_* environment variables. Installed as /usr/local/lib/disk-health/smartd-alert.
+exec /usr/local/sbin/disk-health alert

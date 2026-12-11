@@ -1,0 +1,11 @@
+#!/bin/bash
+# Fake systemctl for the tests: only "systemctl is-active -q UNIT". The unit counts as active for
+# as many calls as $FAKE_SYSTEMD/UNIT says (each call takes one off), then as inactive.
+set -u
+d=${FAKE_SYSTEMD:?FAKE_SYSTEMD is not set}
+printf '%s\n' "$*" >> "$d/calls.log"
+[ $# -eq 3 ] && [ "$1" = is-active ] && [ "$2" = -q ] || { echo "fake systemctl: unexpected call: systemctl $*" >&2; exit 99; }
+n=$(cat "$d/$3" 2> /dev/null || echo 0)
+[ "$n" -gt 0 ] || exit 3
+echo $(( n - 1 )) > "$d/$3"
+exit 0

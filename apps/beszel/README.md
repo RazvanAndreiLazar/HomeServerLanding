@@ -136,6 +136,27 @@ Not set up. An agent on another tailnet machine either listens on a port that th
 (`HUB_URL` + `TOKEN`). The second way goes through oauth2-proxy and needs a login bypass for the
 agent's path (`OAUTH2_PROXY_SKIP_AUTH_ROUTES`), so the first is simpler here.
 
+## SMART data of the disks
+
+Optional: the disks' SMART data (health, temperature, attributes, with history) on the system's
+page. Alerts on disk problems come from [disk-health](../../disk-health/README.md); Beszel only
+notifies when a disk's overall health turns to failed.
+
+`docker-compose.smart.yml` adds it to the agent: the `alpine` agent image (it has `smartctl`), the
+`SYS_RAWIO` capability and read access to the three disks. Turn it on in `.env` (lines at the end
+of `.env.example`): `COMPOSE_FILE`, and each disk by its serial, the same devices as `DISKS` in
+`/etc/disk-health/disk-health.env`:
+
+```bash
+ls -l /dev/disk/by-id/ | grep -v part     # ata-<model>_<serial> -> ../../sdX
+sudo docker compose up -d                 # recreates the agent
+sudo docker compose exec beszel-agent smartctl -H /dev/sdb    # should say PASSED
+```
+
+Inside the agent the disks are always `sda` (system), `sdb` (data) and `sdc` (backup), whatever
+letters they have on the server that boot. If `smartctl` can't open them, remove `:r` from the
+`devices` lines (full access instead of read only) and run `up -d` again.
+
 ## Notes
 
 - The fixed network `172.31.250.0/29` exists so `TRUSTED_PROXY_IPS` can name oauth2-proxy alone:
