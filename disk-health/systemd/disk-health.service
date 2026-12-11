@@ -1,0 +1,9 @@
+[Unit]
+Description=Disk health check (SMART, Btrfs), reported to Uptime Kuma
+Documentation=file:///usr/local/sbin/disk-health
+After=local-fs.target network-online.target smartmontools.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/disk-health

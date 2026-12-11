@@ -1,0 +1,16 @@
+#!/bin/bash
+# Fake btrfs for the tests, in its own folder so one test can use the real one. Answers from
+# $FAKE_BTRFS/<mount point with / as _>/:
+#   stats    what "btrfs device stats PATH" prints
+#   scrub    what "btrfs scrub status -R PATH" prints
+# "btrfs scrub start ..." is only logged. Every call goes to $FAKE_BTRFS/calls.log.
+set -u
+d=${FAKE_BTRFS:?FAKE_BTRFS is not set}
+printf '%s\n' "$*" >> "$d/calls.log"
+key() { printf '%s' "$1" | tr / _; }
+case "$*" in
+    "device stats "*)    cat "$d/$(key "$3")/stats" ;;
+    "scrub status -R "*) cat "$d/$(key "$4")/scrub" ;;
+    "scrub start "*)     ;;
+    *) echo "fake btrfs: unexpected call: btrfs $*" >&2; exit 99 ;;
+esac

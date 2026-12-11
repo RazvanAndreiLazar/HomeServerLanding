@@ -1,0 +1,14 @@
+#!/bin/bash
+# Fake smartctl for the tests. Answers "smartctl -j -x DEVICE" with $FAKE_SMART/<device's file
+# name>.json and the exit code in $FAKE_SMART/<name>.exit (default 0). Logs every call to
+# $FAKE_SMART/calls.log; any other call fails loudly.
+set -u
+d=${FAKE_SMART:?FAKE_SMART is not set}
+printf '%s\n' "$*" >> "$d/calls.log"
+if [ $# -ne 3 ] || [ "$1" != -j ] || [ "$2" != -x ]; then
+    echo "fake smartctl: unexpected call: smartctl $*" >&2
+    exit 99
+fi
+name=$(basename "$3")
+if [ -f "$d/$name.json" ]; then cat "$d/$name.json"; else echo '{"smartctl":{"exit_status":2}}'; fi
+exit "$(cat "$d/$name.exit" 2> /dev/null || echo 0)"

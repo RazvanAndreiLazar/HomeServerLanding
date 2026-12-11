@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily disk health check
+
+[Timer]
+# After the 04:00 backup, early enough to look into a problem the same day
+OnCalendar=*-*-* 09:00:00
+RandomizedDelaySec=5min
+# Run at the next boot if the server was off at 09:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

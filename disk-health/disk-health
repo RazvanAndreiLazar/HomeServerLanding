@@ -1,0 +1,452 @@
+#!/bin/bash
+# Disk health of the server: SMART of every disk, Btrfs error counters and scrubs, reported to an
+# Uptime Kuma push monitor. Installed by disk-health/scripts/setup.sh as /usr/local/sbin/disk-health.
+#
+#   disk-health               check everything once and report (what disk-health.timer runs daily)
+#   disk-health accept        take the current error counters and scrub results as the new normal,
+#                             after a reported problem was looked into
+#   disk-health scrub PATH    scrub one Btrfs file system, then check (what disk-scrub@.timer runs)
+#   disk-health alert         report a problem smartd found (smartd runs it through smartd-alert)
+#   disk-health schedule      print when each self-test and scrub runs
+#   disk-health smartd-conf   print /etc/smartd.conf for DISKS (setup.sh installs it)
+#   disk-health calendar      print each scrub's systemd OnCalendar (setup.sh writes the timers)
+#
+# smartd (smartmontools) runs the self-tests and alerts at once on serious problems. This check runs
+# once a day, so a problem that stays (a failed self-test, new bad sectors, a scrub that found
+# errors) keeps the Kuma monitor down until it is fixed or accepted, and a check that stopped
+# running (no long self-test or scrub for too long, or no report at all) is noticed too.
+set -uo pipefail
+
+config=${DISK_HEALTH_CONFIG:-/etc/disk-health/disk-health.env}
+state=${DISK_HEALTH_STATE:-/var/lib/disk-health}
+
+errors=()          # the problems found by this run; the first one is what Kuma shows
+declare -A d       # what smartctl says about the disk being checked (see smart_jq)
+declare -A kv      # the key-value file read last (read_kv)
+
+days=(- Mon Tue Wed Thu Fri Sat Sun)    # 1 = Monday, as in smartd and date +%u
+nth=(- 1st 2nd 3rd 4th)
+# The days of the month of each week (1-4), as a smartd regex and as a systemd calendar range: the
+# Nth Tuesday of a month is always one of them.
+week_re=(- '0[1-7]' '(0[89]|1[0-4])' '(1[5-9]|2[01])' '2[2-8]')
+week_cal=(- 01..07 08..14 15..21 22..28)
+
+log()  { printf '%s\n' "$*"; }
+fail() { log "FAIL    $*"; errors+=("$*"); }
+die()  { echo "$*" >&2; exit 1; }
+
+push() {   # up|down MESSAGE
+    [ -n "$KUMA_PUSH_URL" ] || return 0
+    curl -fsS -m 10 -G --data-urlencode "status=$1" --data-urlencode "msg=$2" \
+        "${KUMA_PUSH_URL%%\?*}" > /dev/null || log "note    Kuma push failed"
+}
+
+# --- settings ----------------------------------------------------------------------------------
+
+# Reads $config into the settings and these arrays, one entry per disk or file system:
+#   DISKS, one per line: name, hdd or ssd, week of its long self-test (1-4), device
+#     -> disk_name, disk_type, disk_week, disk_dev
+#   FILESYSTEMS, one Btrfs mount point per line and the week of its scrub (1-4)
+#     -> fs_path, fs_week
+load_config() {
+    local name type week dev path extra v
+    [ -r "$config" ] || die "Can't read $config (run as root; install with disk-health/scripts/setup.sh)"
+    set -a
+    # shellcheck source=/dev/null
+    . "$config"
+    set +a
+    : "${DISKS:=}" "${FILESYSTEMS:=}" "${KUMA_PUSH_URL:=}"
+    : "${SHORT_DAY:=3}" "${SHORT_HOUR:=3}" "${LONG_DAY:=2}" "${LONG_HOUR:=5}"
+    : "${MAX_TEST_AGE_DAYS:=40}" "${MAX_SCRUB_AGE_DAYS:=40}"
+    : "${HDD_TEMP_WARN:=50}" "${HDD_TEMP_CRIT:=55}" "${SSD_TEMP_WARN:=60}" "${SSD_TEMP_CRIT:=70}"
+    : "${SSD_WEAR_MAX:=90}" "${SCRUB_LIMIT:=}" "${WAIT_FOR_UNITS:=server-backup.service}"
+    : "${WAIT_MAX_HOURS:=6}" "${WAIT_POLL_SECONDS:=60}"
+
+    disk_name=() disk_type=() disk_week=() disk_dev=()
+    while read -r name type week dev extra; do
+        [ -n "$name" ] && [[ $name != \#* ]] || continue
+        [[ $type == hdd || $type == ssd ]] && [[ $week == [1-4] ]] && [[ $dev == /* ]] && [ -z "$extra" ] \
+            || die "DISKS in $config: expected 'name hdd|ssd 1-4 /dev/disk/by-id/...', got: $name $type $week $dev $extra"
+        disk_name+=("$name") disk_type+=("$type") disk_week+=("$week") disk_dev+=("$dev")
+    done <<< "$DISKS"
+
+    fs_path=() fs_week=()
+    while read -r path week extra; do
+        [ -n "$path" ] && [[ $path != \#* ]] || continue
+        [[ $path == /* ]] && [[ $week == [1-4] ]] && [ -z "$extra" ] \
+            || die "FILESYSTEMS in $config: expected '/mount/point 1-4', got: $path $week $extra"
+        fs_path+=("$path") fs_week+=("$week")
+    done <<< "$FILESYSTEMS"
+
+    for v in SHORT_DAY LONG_DAY; do [[ ${!v} == [1-7] ]] || die "$v must be 1 (Monday) to 7 (Sunday)"; done
+    for v in SHORT_HOUR LONG_HOUR; do [[ ${!v} =~ ^([01]?[0-9]|2[0-3])$ ]] || die "$v must be an hour, 0 to 23"; done
+    SHORT_HOUR=$(( 10#$SHORT_HOUR )) LONG_HOUR=$(( 10#$LONG_HOUR ))
+}
+
+# --- smartd-conf, calendar, schedule: what setup.sh installs, and when it runs -----------------
+
+smartd_conf() {
+    local i warn crit
+    cat <<EOF
+# /etc/smartd.conf, made by "disk-health smartd-conf" from $config.
+# Don't edit here: change $config and run disk-health/scripts/setup.sh again.
+#
+# Every disk: watch all SMART data (-a), keep offline data collection and attribute saving on,
+# read it every hour (-c i), don't wake a sleeping disk unless it slept through 24 reads (-n), report
+# any change of the reallocated, uncorrectable and cable error counts (-R), and alerts go to
+# disk-health (-M exec).
+# -s: short self-test every ${days[SHORT_DAY]} at ${SHORT_HOUR}:00, long self-test on one ${days[LONG_DAY]} a month.
+# -W: log the temperature from the first value, alert from the second.
+DEFAULT -a -o on -S on -c i=3600 -n standby,24,q -R 5! -R 187! -R 199! -m <nomailer> -M exec /usr/local/lib/disk-health/smartd-alert
+EOF
+    for i in "${!disk_name[@]}"; do
+        if [ "${disk_type[i]}" = hdd ]; then warn=$HDD_TEMP_WARN crit=$HDD_TEMP_CRIT; else warn=$SSD_TEMP_WARN crit=$SSD_TEMP_CRIT; fi
+        printf '\n# %s disk (%s), long self-test on the %s %s of the month\n' \
+            "${disk_name[i]}" "${disk_type[i]}" "${nth[disk_week[i]]}" "${days[LONG_DAY]}"
+        printf '%s -W 0,%s,%s -s (S/../../%s/%02d|L/../%s/%s/%02d)\n' "${disk_dev[i]}" "$warn" "$crit" \
+            "$SHORT_DAY" "$SHORT_HOUR" "${week_re[disk_week[i]]}" "$LONG_DAY" "$LONG_HOUR"
+    done
+}
+
+calendar() {
+    local i
+    for i in "${!fs_path[@]}"; do
+        printf '%s\t%s *-*-%s %02d:00:00\n' "${fs_path[i]}" "${days[LONG_DAY]}" "${week_cal[fs_week[i]]}" "$LONG_HOUR"
+    done
+}
+
+schedule() {
+    local w i jobs
+    printf '%-18s %s\n' "every hour" "smartd reads the SMART data of every disk"
+    printf '%-18s %s\n' "daily" "disk-health checks everything and reports to Uptime Kuma (disk-health.timer)"
+    printf '%-18s %s\n' "$(printf '%s %02d:00' "${days[SHORT_DAY]}" "$SHORT_HOUR")" "short self-test of every disk (about 2 minutes)"
+    for w in 1 2 3 4; do
+        jobs=
+        for i in "${!disk_name[@]}"; do [ "${disk_week[i]}" != "$w" ] || jobs+=", long self-test of the ${disk_name[i]} disk"; done
+        for i in "${!fs_path[@]}"; do [ "${fs_week[i]}" != "$w" ] || jobs+=", scrub of ${fs_path[i]}"; done
+        [ -n "$jobs" ] || continue
+        printf '%-18s %s\n' "$(printf '%s %s %02d:00' "${nth[w]}" "${days[LONG_DAY]}" "$LONG_HOUR")" "${jobs#, }"
+    done
+}
+
+# --- alert: smartd's alerts, passed on to Kuma -------------------------------------------------
+
+alert() {
+    local i msg who=${SMARTD_DEVICE:-unknown disk}
+    for i in "${!disk_dev[@]}"; do
+        [ "${disk_dev[i]}" != "${SMARTD_DEVICE:-}" ] || who="${disk_name[i]} disk"
+    done
+    if [ "${SMARTD_FAILTYPE:-}" = EmailTest ]; then
+        msg="smartd test alert from the $who: alerts reach Kuma"
+        logger -t disk-health "$msg" 2> /dev/null
+        push up "$msg"
+    else
+        msg="$who: ${SMARTD_MESSAGE:-smartd reported ${SMARTD_FAILTYPE:-a problem}}"
+        logger -p user.crit -t disk-health "$msg" 2> /dev/null
+        push down "$msg"
+    fi
+    log "$msg"
+}
+
+# --- scrub -------------------------------------------------------------------------------------
+
+scrub() {   # PATH
+    local path=$1 p known=no
+    for p in "${fs_path[@]}"; do [ "$p" != "$path" ] || known=yes; done
+    [ $known = yes ] || die "usage: disk-health scrub PATH, with PATH one of FILESYSTEMS in $config"
+    mountpoint -q "$path" || die "$path is not mounted"
+    wait_for_units
+    log "scrub   $path${SCRUB_LIMIT:+ (at most $SCRUB_LIMIT/s)}"
+    btrfs scrub start -B -d ${SCRUB_LIMIT:+--limit "$SCRUB_LIMIT"} "$path"
+    log "scrub   exit code $?, checking"
+    check no
+}
+
+# Not at the same time as the backup, which reads the data disk and writes the backup disk.
+wait_for_units() {
+    local unit waited=0
+    for unit in $WAIT_FOR_UNITS; do
+        while systemctl is-active -q "$unit"; do
+            [ $waited -gt 0 ] || log "wait    $unit is running"
+            if [ $(( waited * WAIT_POLL_SECONDS )) -ge $(( WAIT_MAX_HOURS * 3600 )) ]; then
+                log "note    $unit still running after $WAIT_MAX_HOURS h, scrubbing anyway"
+                return
+            fi
+            sleep "$WAIT_POLL_SECONDS"
+            waited=$(( waited + 1 ))
+        done
+    done
+}
+
+# --- check -------------------------------------------------------------------------------------
+
+check() {   # yes on "disk-health accept"
+    local i cmd
+    accept=$1
+    exec 9> /run/disk-health.lock
+    flock -w 300 9 || die "Another disk-health check is still running"
+    mkdir -p "$state/disks" "$state/fs"
+    boot_id=$(cat /proc/sys/kernel/random/boot_id)
+    now=$(date +%s)
+    trap finish EXIT
+
+    for cmd in smartctl jq btrfs curl; do
+        command -v "$cmd" > /dev/null || fail "$cmd is not installed"
+    done
+    [ ${#disk_name[@]} -gt 0 ] || fail "no DISKS in $config"
+    for i in "${!disk_name[@]}"; do check_disk "${disk_name[i]}" "${disk_type[i]}" "${disk_dev[i]}"; done
+    for i in "${!fs_path[@]}"; do check_fs "${fs_path[i]}"; done
+    [ "$accept" = no ] || log "note    accepted the current counters and scrub results as the new normal"
+}
+
+# Reports to Kuma when the check ends, also when it ends unexpectedly.
+finish() {
+    local code=$? msg
+    if [ $code -ne 0 ] && [ ${#errors[@]} -eq 0 ]; then
+        errors+=("check stopped unexpectedly (exit code $code)")
+    fi
+    if [ ${#errors[@]} -eq 0 ]; then
+        log "done    all ok"
+        push up "OK: ${#disk_name[@]} disks, ${#fs_path[@]} file systems"
+        exit 0
+    fi
+    msg=${errors[0]}
+    [ ${#errors[@]} -eq 1 ] || msg+=" (and $(( ${#errors[@]} - 1 )) more)"
+    log "done    with problems, see the FAIL lines"
+    push down "$msg"
+    exit 1
+}
+
+# Key-value files in $state: one "key value" per line.
+read_kv() {   # FILE, into kv
+    local k v
+    kv=()
+    [ -f "$1" ] || return 0
+    while read -r k v; do [ -n "$k" ] && kv[$k]=$v; done < "$1"
+}
+write_kv() {   # FILE KEY VALUE [KEY VALUE ...]
+    local file=$1; shift
+    : > "$file.tmp"
+    while [ $# -gt 0 ]; do printf '%s %s\n' "$1" "$2" >> "$file.tmp"; shift 2; done
+    mv "$file.tmp" "$file"
+}
+
+# Error counters are compared to a baseline: taken on the first check and by "disk-health accept",
+# any rise above it is a problem.
+baseline() {   # FILE NOTE KEY VALUE [KEY VALUE ...], into kv
+    local file=$1 note=$2; shift 2
+    if [ ! -f "$file" ] || [ "$accept" = yes ]; then
+        [ -f "$file" ] || log "note    $note"
+        write_kv "$file" "$@"
+    fi
+    read_kv "$file"
+}
+
+# --- check: disks ------------------------------------------------------------------------------
+
+# SMART attributes that only go up while a disk degrades.
+counter_ids=(5 10 183 184 187 188 196 197 198 199 171 172 181 182)
+# SMART attributes counting power loss: fine across a reboot, a problem when they rise while the
+# server runs.
+power_ids=(12 174 192)
+
+# What one disk's smartctl -x JSON says, as "key<TAB>value" lines: c_ID and n_ID are the raw value
+# and the name of SMART attribute ID.
+read -r -d '' smart_jq <<'JQ'
+def stat($n): [.ata_device_statistics.pages[]?.table[]? | select(.name == $n) | .value] | first;
+def tests: .ata_smart_self_test_log.extended.table // .ata_smart_self_test_log.standard.table // [];
+def st: (.status.value // 0) / 16 | floor;
+def kv($k; $v): if $v == null then empty else "\($k)\t\($v)" end;
+kv("passed"; .smart_status.passed),
+kv("hours"; .power_on_time.hours),
+kv("temp"; .temperature.current),
+kv("errlog"; .ata_smart_error_log.extended.count // .ata_smart_error_log.summary.count),
+kv("c_uncorrectable"; stat("Number of Reported Uncorrectable Errors")),
+kv("wear"; stat("Percentage Used Endurance Indicator") // .endurance_used.current_percent),
+kv("testing"; if (.ata_smart_data.self_test | st) == 15 then 1 else null end),
+kv("failing"; [.ata_smart_attributes.table[]? | select(.when_failed == "now") | .name]
+              | if length > 0 then join(", ") else null end),
+(.ata_smart_attributes.table[]? | kv("c_\(.id)"; .raw.value), kv("n_\(.id)"; .name)),
+(tests | first | if . then
+    kv("last_test"; .type.string), kv("last_status"; .status.value),
+    kv("last_text"; .status.string), kv("last_hours"; .lifetime_hours)
+ else empty end),
+kv("long_hours"; [tests[] | select((.type.value == 2 or .type.value == 130) and st == 0) | .lifetime_hours] | first)
+JQ
+
+# The disk_* steps below use check_disk's label, type and dir (the disk's folder in $state), and d.
+check_disk() {   # NAME TYPE DEVICE
+    local label="$1 disk" type=$2 dev=$3 json rc k v dir
+    local before=${#errors[@]}
+    if [ ! -e "$dev" ]; then fail "$label: $dev not found"; return; fi
+    json=$(smartctl -j -x "$dev")
+    rc=$?
+    # Bits 0 and 1 of smartctl's exit code: it couldn't read the disk. The others are warnings.
+    if [ $(( rc & 3 )) -ne 0 ] || ! jq -e '.smart_status' <<< "$json" > /dev/null 2>&1; then
+        fail "$label: can't read its SMART data (smartctl exit code $rc)"
+        return
+    fi
+    d=()
+    while IFS=$'\t' read -r k v; do d[$k]=$v; done < <(jq -r "$smart_jq" <<< "$json")
+    dir="$state/disks/$(jq -r '.serial_number // "unknown"' <<< "$json")"
+    mkdir -p "$dir"
+    [ -f "$dir/first_hours" ] || echo "${d[hours]:-0}" > "$dir/first_hours"
+
+    [ "${d[passed]:-}" != false ] || fail "$label: SMART overall health FAILED, replace it"
+    [ -z "${d[failing]:-}" ] || fail "$label: SMART attribute failing now: ${d[failing]}"
+    disk_counters
+    disk_power
+    disk_self_tests
+    disk_limits
+
+    if [ ${#errors[@]} -eq "$before" ]; then
+        log "ok      $label: health passed, ${d[temp]:-?} °C, ${d[hours]:-?} h${d[testing]:+, self-test running}"
+    fi
+}
+
+disk_counters() {
+    local id key v base what
+    local args=(errlog "${d[errlog]:-0}" c_uncorrectable "${d[c_uncorrectable]:-0}")
+    for id in "${counter_ids[@]}"; do [ -z "${d[c_$id]:-}" ] || args+=("c_$id" "${d[c_$id]}"); done
+    baseline "$dir/baseline" "$label: first check, its counters are the baseline" "${args[@]}"
+    for key in "${counter_ids[@]/#/c_}" c_uncorrectable errlog; do
+        v=${d[$key]:-} base=${kv[$key]:-0}
+        [ -n "$v" ] && [ "$v" -gt "$base" ] 2> /dev/null || continue
+        case $key in
+            errlog) what="errors in its error log" ;;
+            c_uncorrectable) what="Reported_Uncorrectable_Errors (device statistics)" ;;
+            *) what=${d[n_${key#c_}]:-attribute ${key#c_}} ;;
+        esac
+        fail "$label: $what rose from $base to $v"
+    done
+}
+
+# Power lost while the server was running: loose power or SATA cable, failing power supply.
+disk_power() {
+    local id v args=(boot_id "$boot_id")
+    read_kv "$dir/power"
+    for id in "${power_ids[@]}"; do
+        v=${d[c_$id]:-}
+        [ -n "$v" ] || continue
+        args+=("c_$id" "$v")
+        if [ "${kv[boot_id]:-}" = "$boot_id" ] && [ -n "${kv[c_$id]:-}" ] && [ "$v" -gt "${kv[c_$id]}" ]; then
+            fail "$label: ${d[n_$id]} rose from ${kv[c_$id]} to $v while the server was running (check its power and data cables)"
+        fi
+    done
+    write_kv "$dir/power" "${args[@]}"
+}
+
+# The newest self-test must not have failed, and a long one must have completed recently.
+disk_self_tests() {
+    local result=$(( ${d[last_status]:-0} >> 4 )) age since
+    # Self-test results: 0 passed, 1-2 aborted, 3-8 failed, 15 running.
+    if [ "$result" -ge 3 ] && [ "$result" -le 8 ]; then
+        fail "$label: last self-test (${d[last_test]}) failed: ${d[last_text]}"
+    fi
+    [ -z "${d[testing]:-}" ] && [ -n "${d[hours]:-}" ] || return 0
+    # Hours since the first check, or since the last long test if that is sooner. The self-test log
+    # keeps the disk's power-on hours in 16 bits.
+    age=$(( d[hours] - $(cat "$dir/first_hours") ))
+    if [ -n "${d[long_hours]:-}" ]; then
+        since=$(( ((d[hours] - d[long_hours]) % 65536 + 65536) % 65536 ))
+        [ $since -ge $age ] || age=$since
+    fi
+    if [ $age -gt $(( MAX_TEST_AGE_DAYS * 24 )) ]; then
+        fail "$label: no completed long self-test in $(( age / 24 )) days (is smartd running?)"
+    fi
+}
+
+disk_limits() {
+    local warn
+    if [ "$type" = hdd ]; then warn=$HDD_TEMP_WARN; else warn=$SSD_TEMP_WARN; fi
+    if [ -n "${d[temp]:-}" ] && [ "${d[temp]}" -ge "$warn" ]; then
+        fail "$label: ${d[temp]} °C (limit $warn °C)"
+    fi
+    if [ "$type" = ssd ] && [ -n "${d[wear]:-}" ] && [ "${d[wear]}" -ge "$SSD_WEAR_MAX" ]; then
+        fail "$label: ${d[wear]} % of its rated write endurance used"
+    fi
+}
+
+# --- check: Btrfs file systems -----------------------------------------------------------------
+
+# The fs_* steps below use check_fs's path and dir (the file system's folder in $state), and set
+# its started and status (of the last scrub).
+check_fs() {   # PATH
+    local path=$1 dir="$state/fs/${1//\//_}" started='' status=''
+    local before=${#errors[@]}
+    if ! mountpoint -q "$path"; then fail "$path is not mounted"; return; fi
+    mkdir -p "$dir"
+    [ -f "$dir/first_seen" ] || echo "$now" > "$dir/first_seen"
+
+    fs_errors && fs_scrub
+
+    if [ ${#errors[@]} -eq "$before" ]; then
+        log "ok      $path: no Btrfs errors, last scrub ${started:-never}${status:+ ($status)}"
+    fi
+}
+
+# Errors Btrfs met in normal use, summed over the file system's devices.
+fs_errors() {
+    local out key v base args=()
+    local -A stats=()
+    if ! out=$(btrfs device stats "$path" 2>&1); then fail "$path: btrfs device stats failed: $out"; return 1; fi
+    while read -r key v; do   # [/dev/sdb].corruption_errs 0
+        key=${key##*.}
+        stats[$key]=$(( ${stats[$key]:-0} + v ))
+    done <<< "$out"
+    for key in "${!stats[@]}"; do args+=("$key" "${stats[$key]}"); done
+    baseline "$dir/baseline" "$path: first check, its error counters are the baseline" "${args[@]}"
+    for key in $(printf '%s\n' "${!stats[@]}" | sort); do
+        v=${stats[$key]} base=${kv[$key]:-0}
+        [ "$v" -le "$base" ] || fail "$path: Btrfs $key rose from $base to $v"
+    done
+}
+
+# The last scrub: its errors (unless accepted) and its age. Btrfs keeps only the last scrub, so
+# last_finished in $state remembers when the last one that finished started.
+fs_scrub() {
+    local out errs ref v age
+    if ! out=$(btrfs scrub status -R "$path" 2>&1); then fail "$path: btrfs scrub status failed: $out"; return 1; fi
+    started=$(sed -n 's/^Scrub started:[[:space:]]*//p' <<< "$out")
+    status=$(sed -n 's/^Status:[[:space:]]*//p' <<< "$out")
+    if [ "$accept" = yes ] && [ -n "$started" ]; then echo "$started" > "$dir/scrub_accepted"; fi
+    [ "$status" != running ] || return 0
+
+    if [ -n "$started" ]; then
+        errs=$(awk -F': *' '/^[[:space:]]*(read|csum|verify|super|uncorrectable|corrected)_errors:/ && $2 > 0 {
+                   gsub(/[[:space:]]/, "", $1); printf "%s%s %s", (n++ ? ", " : ""), $1, $2 }' <<< "$out")
+        if [ -n "$errs" ] && [ "$started" != "$(cat "$dir/scrub_accepted" 2> /dev/null)" ]; then
+            fail "$path: the scrub of $started found errors: $errs"
+        fi
+        [ "$status" = finished ] || log "note    $path: the scrub of $started is $status"
+    fi
+    if [ "$status" = finished ]; then
+        v=$(date -d "$started" +%s 2> /dev/null) && echo "$v" > "$dir/last_finished"
+    fi
+
+    ref=$(cat "$dir/first_seen")
+    v=$(cat "$dir/last_finished" 2> /dev/null || echo 0)
+    [ "$v" -le "$ref" ] || ref=$v
+    age=$(( (now - ref) / 86400 ))
+    if [ $age -gt "$MAX_SCRUB_AGE_DAYS" ]; then
+        fail "$path: no completed scrub in $age days (is disk-scrub@$(systemd-escape -p "$path" 2> /dev/null || echo "...").timer enabled?)"
+    fi
+}
+
+# --- main --------------------------------------------------------------------------------------
+
+load_config
+case ${1:-} in
+    smartd-conf) smartd_conf; exit 0 ;;
+    calendar)    calendar; exit 0 ;;
+    schedule)    schedule; exit 0 ;;
+    ''|accept|scrub|alert) ;;
+    *) die "usage: disk-health [accept | scrub PATH | alert | schedule | smartd-conf | calendar]" ;;
+esac
+[ "$EUID" -eq 0 ] || die "Run as root"
+case ${1:-} in
+    alert)  alert ;;
+    scrub)  scrub "${2:-}" ;;
+    accept) check yes ;;
+    '')     check no ;;
+esac
