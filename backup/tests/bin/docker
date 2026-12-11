@@ -1,0 +1,58 @@
+#!/bin/bash
+# Fake docker CLI for the tests. Answers exactly the calls server-backup makes, from fixtures in
+# $FAKE_DOCKER, and logs every call to $FAKE_DOCKER/calls.log. Any other call fails loudly, so a
+# change in how the script talks to Docker shows up in the tests.
+#
+#   $FAKE_DOCKER/root_dir                    docker info's DockerRootDir (missing: info fails)
+#   $FAKE_DOCKER/ps_fails                    present: docker ps fails
+#   $FAKE_DOCKER/containers/<name>/          one running container
+#       env        its environment, one VAR=value per line
+#       mounts     its mounts, one destination|source per line
+#       dump       what pg_dumpall prints
+#       exit_code  pg_dumpall's exit code (default 0)
+set -u
+d=${FAKE_DOCKER:?FAKE_DOCKER is not set}
+printf '%s\n' "$*" >> "$d/calls.log"
+
+unexpected() {
+    printf 'UNEXPECTED %s\n' "$*" >> "$d/calls.log"
+    echo "fake docker: unexpected call: docker $*" >&2
+    exit 99
+}
+container() {
+    [ -d "$d/containers/$1" ] || { echo "Error: No such object: $1" >&2; exit 1; }
+    echo "$d/containers/$1"
+}
+
+case ${1:-} in
+info)
+    [ "$*" = "info --format {{.DockerRootDir}}" ] || unexpected "$@"
+    [ -f "$d/root_dir" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    cat "$d/root_dir"
+    ;;
+ps)
+    [ "$*" = "ps --format {{.Names}}" ] || unexpected "$@"
+    [ ! -e "$d/ps_fails" ] || { echo "error during connect" >&2; exit 1; }
+    [ ! -d "$d/containers" ] || ls -1 "$d/containers"
+    ;;
+inspect)
+    [ $# -eq 4 ] && [ "$2" = -f ] || unexpected "$@"
+    c=$(container "$4") || exit 1
+    case $3 in
+        '{{range .Config.Env}}{{println .}}{{end}}')
+            cat "$c/env" 2> /dev/null; echo ;;
+        '{{range .Mounts}}{{.Destination}}|{{.Source}}{{println}}{{end}}')
+            cat "$c/mounts" 2> /dev/null; echo ;;
+        *) unexpected "$@" ;;
+    esac
+    ;;
+exec)
+    [ $# -eq 5 ] && [ "$3" = sh ] && [ "$4" = -c ] && [[ $5 == *pg_dumpall* ]] || unexpected "$@"
+    c=$(container "$2") || exit 1
+    [ ! -f "$c/dump" ] || cat "$c/dump"
+    exit "$(cat "$c/exit_code" 2> /dev/null || echo 0)"
+    ;;
+*)
+    unexpected "$@"
+    ;;
+esac

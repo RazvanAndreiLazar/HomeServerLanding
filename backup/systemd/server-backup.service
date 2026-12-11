@@ -1,0 +1,13 @@
+[Unit]
+Description=Server backup to the backup disk (restic)
+Documentation=file:///usr/local/sbin/server-backup
+Wants=docker.service
+After=docker.service local-fs.target network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/server-backup
+# Stay out of the way of the apps
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

@@ -1,0 +1,21 @@
+# What restic leaves out, one pattern per line. setup.sh copies this file to
+# /etc/server-backup/excludes.txt on the first run; change that copy on the server.
+# A pattern with a leading / is a full path; without one it matches a name at any depth.
+#
+# Left out automatically, no line needed: Docker's and containerd's storage, the raw folders of
+# running PostgreSQL databases (dumped instead), live SQLite files under SQLITE_DIRS (copied
+# instead), the local snapshots, and folders marked as caches (CACHEDIR.TAG).
+
+# Rebuilt by the apps
+jellyfin/cache
+.cache
+
+# Trash and file system leftovers
+.Trash-*
+lost+found
+
+# Editor servers in home folders, reinstalled on the next connection
+.vscode-server
+
+# Uncomment to leave out the films and series if space gets tight
+# /srv/data/media

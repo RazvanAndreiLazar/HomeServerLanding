@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly server backup
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=10min
+# Run at the next boot if the server was off at 04:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
