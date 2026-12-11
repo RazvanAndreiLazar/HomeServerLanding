@@ -1,0 +1,260 @@
+#!/bin/bash
+# Nightly backup of the server to the backup disk, with restic.
+# Installed by backup/scripts/setup.sh as /usr/local/sbin/server-backup; server-backup.timer runs it.
+#
+#   server-backup                one backup run (what the timer does)
+#   server-backup restic ARGS    restic with the backup's settings, e.g. snapshots, ls, restore
+#
+# A run:
+#   1. checks that both disks are mounted and the repository exists
+#   2. dumps every running PostgreSQL container (pg_dumpall) into the staging folder
+#   3. copies the SQLite databases under SQLITE_DIRS with sqlite3 .backup (safe while the apps run)
+#   4. takes a read-only Btrfs snapshot of the data disk, so its files are copied as of one moment
+#   5. backs up the snapshot (seen at the data disk's own path), the staging folder and BACKUP_PATHS
+#   6. applies the retention (forget --prune); on CHECK_DAY also reads back part of the stored data
+#   7. keeps the newest LOCAL_SNAPSHOTS snapshots on the data disk for quick undo
+#   8. reports to an Uptime Kuma push monitor: up when everything worked, else down with the error
+# A failed step doesn't stop the later ones: if a dump fails, the files are still backed up.
+set -uo pipefail
+
+config=${SERVER_BACKUP_CONFIG:-/etc/server-backup/backup.env}
+excludes="$(dirname "$config")/excludes.txt"
+
+if [ ! -r "$config" ]; then
+    echo "Can't read $config (run as root; install with backup/scripts/setup.sh)" >&2
+    exit 1
+fi
+set -a; . "$config"; set +a
+: "${DATA_DISK:=/srv/data}" "${BACKUP_DISK:=/srv/backup}" "${STAGING_DIR:=$BACKUP_DISK/staging}"
+: "${LOCAL_SNAPSHOTS:=7}" "${BACKUP_PATHS:=}" "${SQLITE_DIRS:=}"
+: "${KEEP_DAILY:=7}" "${KEEP_WEEKLY:=4}" "${KEEP_MONTHLY:=12}"
+: "${CHECK_DAY:=7}" "${CHECK_SUBSET:=5%}" "${DISK_WARN_PERCENT:=90}" "${KUMA_PUSH_URL:=}"
+
+if [ "${1:-}" = restic ]; then
+    shift
+    exec restic "$@"
+fi
+if [ $# -gt 0 ]; then
+    echo "usage: server-backup | server-backup restic ARGS" >&2
+    exit 2
+fi
+if [ "$EUID" -ne 0 ]; then
+    echo "Run as root" >&2
+    exit 1
+fi
+
+exec 9>/run/server-backup.lock
+if ! flock -n 9; then
+    echo "Another backup is still running" >&2
+    exit 1
+fi
+
+errors=()
+log()  { printf '%s\n' "$*"; }
+fail() { log "FAIL    $*"; errors+=("$*"); }
+
+# Runs on every exit: sums up, reports to Kuma, and makes the unit fail when anything went wrong.
+finish() {
+    local code=$? status=up msg=OK
+    if [ $code -ne 0 ] && [ ${#errors[@]} -eq 0 ]; then
+        errors+=("stopped unexpectedly (exit code $code)")
+    fi
+    if [ ${#errors[@]} -gt 0 ]; then
+        status=down
+        msg=${errors[0]}
+        [ ${#errors[@]} -eq 1 ] || msg+=" (and $(( ${#errors[@]} - 1 )) more)"
+        log "done    with problems, see the FAIL lines"
+    else
+        log "done    all ok"
+    fi
+    if [ -n "$KUMA_PUSH_URL" ]; then
+        curl -fsS -m 10 -G --data-urlencode "status=$status" --data-urlencode "msg=$msg" \
+            "${KUMA_PUSH_URL%%\?*}" > /dev/null || log "note    Kuma push failed"
+    fi
+    [ $status = up ] && exit 0
+    exit 1
+}
+trap finish EXIT
+
+# --- 1. checks ---------------------------------------------------------------
+for cmd in restic sqlite3 btrfs docker curl gzip unshare findmnt; do
+    command -v "$cmd" > /dev/null || fail "$cmd is not installed"
+done
+[ ${#errors[@]} -eq 0 ] || exit 1
+# The disks are mounted with nofail: an unmounted disk leaves an empty folder on the system disk.
+mountpoint -q "$BACKUP_DISK" || { fail "$BACKUP_DISK is not mounted"; exit 1; }
+mountpoint -q "$DATA_DISK"   || { fail "$DATA_DISK is not mounted"; exit 1; }
+if [[ $RESTIC_REPOSITORY == /* ]] && [ ! -f "$RESTIC_REPOSITORY/config" ]; then
+    fail "no restic repository at $RESTIC_REPOSITORY (run setup.sh)"
+    exit 1
+fi
+# The staging folder is deleted below: resolved (no .., no symlinks), it must be a folder inside the
+# backup disk, apart from the repository and its cache.
+below() { [[ $1 == "$2"/* ]]; }
+STAGING_DIR=$(realpath -m "$STAGING_DIR")
+if ! below "$STAGING_DIR" "$(realpath -m "$BACKUP_DISK")"; then
+    fail "STAGING_DIR must be a folder inside $BACKUP_DISK"
+    exit 1
+fi
+for keep in "$RESTIC_REPOSITORY" "${RESTIC_CACHE_DIR:-}"; do
+    [[ $keep == /* ]] || continue
+    keep=$(realpath -m "$keep")
+    if [ "$STAGING_DIR" = "$keep" ] || below "$STAGING_DIR" "$keep" || below "$keep" "$STAGING_DIR"; then
+        fail "STAGING_DIR must be apart from $keep"
+        exit 1
+    fi
+done
+
+# The staging folder holds only this run's copies, so a failed dump never passes off an old one.
+rm -rf --one-file-system "$STAGING_DIR"
+mkdir -p -m 700 "$STAGING_DIR/postgres" "$STAGING_DIR/sqlite"
+generated_excludes="$STAGING_DIR/excludes.generated"
+: > "$generated_excludes"
+exclude() { printf '%s\n' "$1" >> "$generated_excludes"; }
+
+exclude "$DATA_DISK/.snapshots"
+
+# Docker's and containerd's own storage (images, containers, named volumes): rebuilt from the
+# compose files. Also when moved elsewhere with data-root or with a bind mount (e.g. under /home).
+docker_root=$(docker info --format '{{.DockerRootDir}}' 2> /dev/null) && [ -n "$docker_root" ] \
+    && exclude "$(realpath -m "$docker_root")"
+for dir in /var/lib/docker /var/lib/containerd; do
+    exclude "$dir"
+    src=$(findmnt -no SOURCE --mountpoint "$dir" 2> /dev/null) || continue
+    [[ $src == *\[*\] ]] || continue                        # /dev/sdX[/folder] = bind mount
+    dev=${src%%\[*}
+    sub=${src#*\[}; sub=${sub%\]}
+    top=$(findmnt -rno TARGET,FSROOT --source "$dev" | awk '$2 == "/" { print $1; exit }')
+    [ -n "$top" ] && exclude "$(realpath -m "$top/$sub")"
+done
+
+# --- 2. PostgreSQL -------------------------------------------------------------
+# Prints the host folder behind PGDATA inside a container.
+pg_host_dir() {
+    local container=$1 pgdata=$2 dest src best_dest="" best_src=""
+    while IFS='|' read -r dest src; do
+        [ -n "$dest" ] || continue
+        [[ $pgdata == "$dest" || $pgdata == "$dest"/* ]] || continue
+        if [ ${#dest} -gt ${#best_dest} ]; then best_dest=$dest; best_src=$src; fi
+    done < <(docker inspect -f '{{range .Mounts}}{{.Destination}}|{{.Source}}{{println}}{{end}}' "$container")
+    [ -n "$best_src" ] || return 1
+    realpath -m "$best_src${pgdata#"$best_dest"}"
+}
+
+# Every running container with PGDATA set (the official postgres images and Immich's) is dumped.
+if containers=$(docker ps --format '{{.Names}}'); then
+    for c in $containers; do
+        pgdata=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | sed -n 's/^PGDATA=//p')
+        [ -n "$pgdata" ] || continue
+        out="$STAGING_DIR/postgres/$c.sql.gz"
+        if docker exec "$c" sh -c 'pg_dumpall --clean --if-exists -U "${POSTGRES_USER:-postgres}"' \
+                | gzip > "$out.tmp" \
+            && [[ $(gzip -dc "$out.tmp" | tail -n 5) == *"dump complete"* ]]; then
+            mv "$out.tmp" "$out"
+            log "ok      postgres $c ($(du -h "$out" | cut -f1))"
+            # The dump replaces the raw folder: a copy taken while PostgreSQL runs may not start.
+            if host_dir=$(pg_host_dir "$c" "$pgdata"); then
+                exclude "$host_dir"
+            fi
+        else
+            rm -f "$out.tmp"
+            fail "postgres dump of $c failed (its raw folder is backed up instead)"
+        fi
+    done
+else
+    fail "docker ps failed: no database dumps"
+fi
+
+# --- 3. SQLite -------------------------------------------------------------------
+# For folders that can't be snapshotted (not Btrfs). .backup gives a consistent copy while the
+# app keeps writing; the live file (and its -wal/-shm) is then left out of the backup.
+# -readonly: the copy never changes the app's files. Without it, when a crashed app left rows in
+# the WAL, closing the copy's connection writes them into the database and deletes the WAL.
+# Read-only, an empty -wal and the -shm may stay behind, owned like the database (as the app leaves
+# them). A crashed app's rollback journal can't be read read-only: such a database fails here and
+# is backed up as it is, with its journal.
+copies=0
+for d in $SQLITE_DIRS; do
+    if [ ! -d "$d" ]; then fail "SQLITE_DIRS: $d doesn't exist"; continue; fi
+    while IFS= read -r -d '' f; do
+        [ "$(head -c 15 "$f" 2> /dev/null)" = "SQLite format 3" ] || continue
+        if [[ $f == *"'"* ]]; then fail "SQLite: can't copy $f (quote in the name)"; continue; fi
+        dst="$STAGING_DIR/sqlite$f"
+        mkdir -p "$(dirname "$dst")"
+        if sqlite3 -readonly -cmd '.timeout 30000' "$f" ".backup '$dst'" \
+            && [ "$(sqlite3 "$dst" 'PRAGMA quick_check;')" = ok ]; then
+            chown --reference="$f" "$dst"
+            chmod --reference="$f" "$dst"
+            for suffix in "" -wal -shm -journal; do exclude "$f$suffix"; done
+            log "ok      sqlite $f"
+            copies=$((copies + 1))
+        else
+            rm -f "$dst"
+            fail "SQLite copy of $f failed (the live file is backed up instead)"
+        fi
+    done < <(find "$(realpath "$d")" -xdev -type f \
+                \( -name '*.db' -o -name '*.db3' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0)
+done
+log "ok      $copies SQLite database(s) copied"
+
+# --- 4. snapshot of the data disk ------------------------------------------------
+snap_root="$DATA_DISK/.snapshots"
+mkdir -p -m 700 "$snap_root"
+snap="$snap_root/$(date +%F_%H%M%S)"
+if btrfs subvolume snapshot -r "$DATA_DISK" "$snap" > /dev/null; then
+    log "ok      snapshot $snap"
+else
+    fail "snapshot of $DATA_DISK failed: backed up the live folder instead"
+    snap=""
+fi
+
+# --- 5. restic backup --------------------------------------------------------------
+paths=("$DATA_DISK" "$STAGING_DIR")
+for p in $BACKUP_PATHS; do
+    if [ -e "$p" ]; then paths+=("$(realpath "$p")"); else log "note    $p doesn't exist, skipped"; fi
+done
+args=(backup --one-file-system --exclude-caches --tag nightly --exclude-file "$generated_excludes")
+[ -f "$excludes" ] && args+=(--exclude-file "$excludes")
+
+if [ -n "$snap" ]; then
+    # In a private mount namespace, the snapshot is mounted over the data disk's path, so the
+    # backup records the real paths and restic finds the previous run's files to compare with.
+    unshare --mount --propagation private -- \
+        sh -c 'mount --bind "$1" "$2" && shift 2 && exec restic "$@"' \
+        sh "$snap" "$DATA_DISK" "${args[@]}" "${paths[@]}"
+else
+    restic "${args[@]}" "${paths[@]}"
+fi
+rc=$?
+case $rc in
+    0) log "ok      restic backup" ;;
+    3) fail "restic: some files could not be read (journalctl -u server-backup)" ;;
+    *) fail "restic backup failed (exit code $rc)" ;;
+esac
+
+# --- 6. retention and checks -------------------------------------------------------
+if [ $rc -eq 0 ] || [ $rc -eq 3 ]; then
+    if restic forget --group-by host,tags --tag nightly --keep-daily "$KEEP_DAILY" \
+            --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" --prune; then
+        log "ok      retention applied"
+    else
+        fail "restic forget/prune failed"
+    fi
+fi
+if [ "$(date +%u)" = "$CHECK_DAY" ]; then
+    if restic check --read-data-subset="$CHECK_SUBSET"; then
+        log "ok      restic check ($CHECK_SUBSET of the data read back)"
+    else
+        fail "restic check found problems"
+    fi
+fi
+
+# --- 7. local snapshots ----------------------------------------------------------------
+mapfile -t snaps < <(find "$snap_root" -mindepth 1 -maxdepth 1 -name '20??-??-??_??????' | sort)
+for ((i = 0; i < ${#snaps[@]} - LOCAL_SNAPSHOTS; i++)); do
+    btrfs subvolume delete "${snaps[i]}" > /dev/null || fail "couldn't delete snapshot ${snaps[i]}"
+done
+
+use=$(df --output=pcent "$BACKUP_DISK" | tail -n 1 | tr -dc 0-9)
+[ "$use" -lt "$DISK_WARN_PERCENT" ] || fail "$BACKUP_DISK is $use% full"
+log "ok      $BACKUP_DISK $use% full"
