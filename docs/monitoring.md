@@ -92,6 +92,10 @@ monitors above say "answering". Together they show whether a problem is the app 
 If the job doesn't report in time, Kuma alerts. `/api/push/` is the only path of Kuma that
 oauth2-proxy lets through without login.
 
+Push monitors this repository's jobs use, each set up in its README: "Backup"
+([backup](../backup/README.md)) and "Disk health" ([disk-health](../disk-health/README.md)), both
+with a Heartbeat Interval of 90000 s.
+
 ### 4. Optional
 
 - **Maintenance** (left menu): planned downtime, e.g. while upgrading Immich, so no alerts fire.
@@ -146,8 +150,9 @@ Kept out of the default setup; each means editing `apps/beszel/docker-compose.ym
 
 - **Data disk usage**: mount a folder of the disk under `/extra-filesystems/` in the agent
   (example in the compose file). Without it, only the system disk is shown.
-- **S.M.A.R.T. (disk health)**: the agent needs access to the disk devices (and `SYS_RAWIO`/
-  `SYS_ADMIN` capabilities); see Beszel's docs on S.M.A.R.T.
+- **S.M.A.R.T. (disk health)**: `docker-compose.smart.yml`, turned on in `.env`
+  ([apps/beszel, "SMART data of the disks"](../apps/beszel/README.md#smart-data-of-the-disks)).
+  Disk alerts come from [disk-health](../disk-health/README.md), a Kuma push monitor.
 - **GPU** (GTX 1050 Ti): needs the `henrygd/beszel-agent-nvidia` image and the NVIDIA container
   runtime.
 - **Beszel watching itself**: the hub can ping a Kuma Push monitor (`HEARTBEAT_URL` in the
