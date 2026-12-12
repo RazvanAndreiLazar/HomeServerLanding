@@ -19,8 +19,29 @@ authReady.then(auth => {
 
 // Tile links depend on whether someone is logged in.
 Promise.all([appsReady, authReady]).then(([apps, auth]) => {
-  for (const app of apps) renderApp(app, auth.loggedIn);
+  const checks = apps.map(app => renderApp(app, auth.loggedIn));
+  startChecks(checks);
 });
+
+// Re-check every app every 10 s while the tab is visible. Hidden tabs check nothing, and a tab
+// that becomes visible again checks at once instead of showing stale dots.
+const CHECK_EVERY_MS = 10000;
+function startChecks(checks) {
+  let timer = null, running = false;
+  const run = async () => {
+    clearTimeout(timer);
+    if (running) return;              // the round in flight schedules the next one
+    running = true;
+    await Promise.all(checks.map(c => c()));
+    running = false;
+    if (!document.hidden) timer = setTimeout(run, CHECK_EVERY_MS);
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) clearTimeout(timer);
+    else run();
+  });
+  run();
+}
 
 function renderApp(app, loggedIn) {
   const card = document.createElement("a");
@@ -49,7 +70,7 @@ function renderApp(app, loggedIn) {
     card.append(lan);
   }
   grid.append(card);
-  check(app.checkUrl || app.url, dot);
+  return () => check(app.checkUrl || app.url, dot);
 }
 
 // Rough reachability check: an opaque response means the host answered. A response with
@@ -60,10 +81,16 @@ async function check(url, dot) {
   const t = setTimeout(() => ctrl.abort(), 5000);
   try {
     await fetch(url, { mode: "no-cors", cache: "no-store", signal: ctrl.signal });
-    dot.classList.add("ok"); dot.title = "Reachable";
+    setDot(dot, true);
   } catch {
-    dot.classList.add("down"); dot.title = "Not reachable";
+    setDot(dot, false);
   } finally { clearTimeout(t); }
+}
+
+function setDot(dot, ok) {
+  dot.classList.toggle("ok", ok);
+  dot.classList.toggle("down", !ok);
+  dot.title = ok ? "Reachable" : "Not reachable";
 }
 
 function tick() {
