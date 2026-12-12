@@ -21,6 +21,7 @@
     "name": "Uptime Kuma",
     "icon": "📈",
     "description": "Server monitoring (admins)",
+    "groups": ["admins"],
     "url": "https://kuma.{tailnet}",
     "logoutUrl": "https://kuma.{tailnet}/oauth2/sign_out"
   },
@@ -29,6 +30,7 @@
     "name": "Beszel",
     "icon": "📊",
     "description": "Server resources (admins)",
+    "groups": ["admins"],
     "url": "https://beszel.{tailnet}",
     "logoutUrl": "https://beszel.{tailnet}/oauth2/sign_out"
   },
@@ -37,6 +39,7 @@
     "name": "AdGuard Home",
     "icon": "🛡️",
     "description": "Ad blocking (admins)",
+    "groups": ["admins"],
     "url": "https://adguard.{tailnet}",
     "logoutUrl": "https://adguard.{tailnet}/oauth2/sign_out"
   },
@@ -68,6 +71,7 @@
     "name": "code-server",
     "icon": "💻",
     "description": "VS Code in the browser (admins)",
+    "groups": ["admins"],
     "url": "https://code-server.{tailnet}",
     "logoutUrl": "https://code-server.{tailnet}/oauth2/sign_out"
   }

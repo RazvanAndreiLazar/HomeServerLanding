@@ -17,9 +17,10 @@ authReady.then(auth => {
   });
 });
 
-// Tile links depend on whether someone is logged in.
+// Tile links depend on whether someone is logged in; tiles with "groups" need one of them.
 Promise.all([appsReady, authReady]).then(([apps, auth]) => {
-  const checks = apps.map(app => renderApp(app, auth.loggedIn));
+  const checks = apps.filter(app => visibleTo(app, auth.groups))
+    .map(app => renderApp(app, auth.loggedIn));
   startChecks(checks);
 });
 

@@ -1,0 +1,9 @@
+# The logged-in user's groups, for the landing page (apps.json "groups" hides tiles by group).
+# forward_auth (import protected) sets Remote-Groups from Authelia, e.g. "family,admins".
+# Needs the access_control rule for ^/me$ in gateway/authelia/config/configuration.yml.
+handle /me {
+	import protected
+	header Content-Type application/json
+	header Cache-Control no-store
+	respond `{"groups":"{http.request.header.Remote-Groups}"}` 200
+}

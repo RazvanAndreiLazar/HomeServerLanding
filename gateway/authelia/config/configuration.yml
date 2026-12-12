@@ -35,6 +35,11 @@ access_control:
         - '^/rustdesk/key$'
       subject: 'group:family'
       policy: 'one_factor'
+    # Landing page: the logged-in user's own groups (gateway/caddy/routes/me.caddy); any logged-in user
+    - domain: '{{ env "SERVER_NAME" }}'
+      resources:
+        - '^/me$'
+      policy: 'one_factor'
 
 session:
   cookies:

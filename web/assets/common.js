@@ -36,21 +36,27 @@ const appsReady = (async () => {
 })();
 
 // Authelia login state. Uses Authelia's internal API (/auth/api/*): re-test after upgrades.
-// Resolves to { loggedIn, userName }.
+// Resolves to { loggedIn, userName, groups }. Groups come from /me (gateway/caddy/routes/me.caddy).
 const authReady = (async () => {
   try {
     const state = await fetch("/auth/api/state", { cache: "no-store" }).then(r => r.json());
     if (state?.data?.authentication_level > 0) {
-      let userName = state.data.username || "";
-      try {
-        const info = await fetch("/auth/api/user/info", { cache: "no-store" }).then(r => r.json());
-        userName = info?.data?.display_name || userName;
-      } catch {}
-      return { loggedIn: true, userName };
+      let userName = state.data.username || "", groups = [];
+      const [info, me] = await Promise.all(["/auth/api/user/info", "/me"].map(url =>
+        fetch(url, { cache: "no-store" }).then(r => r.json()).catch(() => null)));
+      userName = info?.data?.display_name || userName;
+      if (typeof me?.groups === "string") groups = me.groups.split(",").map(g => g.trim()).filter(Boolean);
+      return { loggedIn: true, userName, groups };
     }
   } catch {}
-  return { loggedIn: false, userName: "" };
+  return { loggedIn: false, userName: "", groups: [] };
 })();
+
+// apps.json "groups": the tile is shown only to members of one of these groups (and to no guest).
+// Only hides the tile; the app's own login still decides who gets in.
+function visibleTo(app, groups) {
+  return !app.groups || app.groups.some(g => groups.includes(g));
+}
 
 // Login page; "rd" brings the user back afterwards.
 function logIn(returnTo = location.origin + "/") {

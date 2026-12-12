@@ -83,6 +83,7 @@ Add an entry to `web/apps.json`. No restart needed.
 | `guestUrl` | Optional: link for visitors who aren't logged in |
 | `lanUrl` | Optional: "Open on home network" link; omitted when `LAN_IP` is empty |
 | `logoutUrl` | Optional: receives a blind `POST` with the app's cookies on "Log Out" |
+| `groups` | Optional: show the tile only to logged-in members of one of these Authelia groups, e.g. `["admins"]`. Hides the tile only; the app's own access rule still decides who gets in |
 
 `{tailnet}` (e.g. `tailXXXX.ts.net`) and `{lan}` (`LAN_IP`) are filled in from `/config.json`, so
 no machine-specific values are committed.
