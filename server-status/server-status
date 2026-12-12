@@ -1,0 +1,341 @@
+#!/usr/bin/python3
+"""Server status for the landing page's sidebar (docs/monitoring-sidebar.md).
+
+Installed by server-status/scripts/setup.sh as /usr/local/sbin/server-status.
+
+  server-status              collect in three tiers (5 s, 60 s, 1 h) and keep writing the JSON
+                             (what server-status.service runs)
+  server-status once         collect everything once and print the JSON (to check by hand)
+  server-status mark-boot    at boot: note whether the last shutdown was clean, then mark "running"
+  server-status mark-clean   at a normal shutdown or reboot: mark "clean"
+
+The JSON goes to RAM (/run), never to the SSD. Only the hourly tier writes to the state folder:
+the energy per day, the last backup and disk-health results, and the "last seen alive" time.
+Standard library only.
+"""
+
+import json
+import os
+import re
+import sys
+import time
+
+ENV = os.environ.get
+CONFIG = ENV("SERVER_STATUS_CONFIG", "/etc/server-status/server-status.env")
+STATE = ENV("SERVER_STATUS_STATE", "/var/lib/server-status")
+OUTPUT = ENV("SERVER_STATUS_OUTPUT", "/run/server-status/status.json")
+SYS = ENV("SERVER_STATUS_SYS", "/sys")      # fake trees in the tests
+PROC = ENV("SERVER_STATUS_PROC", "/proc")
+RUN = ENV("SERVER_STATUS_RUN", "/run")
+
+VERSION = 1
+
+
+# --- settings -------------------------------------------------------------------------------------
+
+def read_env(path):
+    """KEY=value lines as written in disk-health.env and server-status.env: bare, 'single' or
+    "double" quoted, a double-quoted value may span lines. Comments and blank lines are skipped.
+    Nothing is expanded or run."""
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    pos = 0
+    pattern = re.compile(r"""^[ \t]*([A-Za-z_][A-Za-z0-9_]*)=("([^"]*)"|'([^']*)'|([^\s#]*))""", re.M)
+    for m in pattern.finditer(text):
+        if m.start() < pos:
+            continue
+        key = m.group(1)
+        out[key] = next(g for g in (m.group(3), m.group(4), m.group(5)) if g is not None)
+        pos = m.end()
+    return out
+
+
+def table(value):
+    """A multi-line setting as rows of words, without blank lines and comments."""
+    rows = []
+    for line in value.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            rows.append(line.split())
+    return rows
+
+
+def load_settings(path=CONFIG):
+    """server-status.env plus what it takes from disk-health.env (disks, temperature levels)."""
+    s = read_env(path)
+    dh = read_env(s.get("DISK_HEALTH_CONFIG", "/etc/disk-health/disk-health.env"))
+    labels = {row[0]: " ".join(row[1:]) for row in table(s.get("DISK_LABELS", ""))}
+    disks = []
+    for row in table(dh.get("DISKS", "")):
+        name, kind, _week, dev = row[:4]
+        disks.append({"id": name, "kind": kind, "dev": dev, "label": labels.get(name, name)})
+    order = list(labels)
+    disks.sort(key=lambda d: order.index(d["id"]) if d["id"] in order else len(order))
+    s["disks"] = disks
+    for k, default in (("HDD_TEMP_WARN", 50), ("HDD_TEMP_CRIT", 55),
+                       ("SSD_TEMP_WARN", 60), ("SSD_TEMP_CRIT", 70)):
+        s[k] = dh.get(k, str(default))
+    s["fans"] = [{"n": int(r[0]), "label": " ".join(r[1:]) or f"fan{r[0]}"}
+                 for r in table(s.get("FANS", ""))]
+    s["filesystems"] = [{"path": r[0], "label": " ".join(r[1:]) or r[0]}
+                        for r in table(s.get("FILESYSTEMS", ""))]
+    return s
+
+
+def num(s, key):
+    return float(s[key])
+
+
+# --- levels (D11) ---------------------------------------------------------------------------------
+
+def level(value, warn=None, crit=None, below=False):
+    """'ok', 'warn' or 'crit' for a value against its levels (below=True: low is bad)."""
+    if value is None:
+        return "ok"
+    worse = (lambda v, t: v < t) if below else (lambda v, t: v >= t)
+    if crit is not None and worse(value, crit):
+        return "crit"
+    if warn is not None and worse(value, warn):
+        return "warn"
+    return "ok"
+
+
+def worst_and_counts(snapshot):
+    """The worst level anywhere in the snapshot (the dot on the phone's button) and how many
+    values are at each level (the line under the sidebar's title)."""
+    counts = {"warn": 0, "crit": 0}
+
+    def walk(x):
+        if isinstance(x, dict):
+            if x.get("level") in counts:
+                counts[x["level"]] += 1
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(snapshot)
+    worst = "crit" if counts["crit"] else "warn" if counts["warn"] else "ok"
+    return worst, counts
+
+
+# --- sources: fast tier (5 s) ---------------------------------------------------------------------
+# Plain reads of /proc and /sys: no side effects on the hardware (D6).
+
+def read_cpu_times():
+    """Busy and total jiffies from /proc/stat (load = difference between two rounds)."""
+    return None  # TODO
+
+
+def read_cpu_temp():
+    """Package temperature from the coretemp hwmon (temp1_input), in °C."""
+    return None  # TODO
+
+
+def read_rapl_energy_uj():
+    """CPU package energy counter, /sys/class/powercap/intel-rapl:0/energy_uj (root only).
+    Wraps at max_energy_range_uj."""
+    return None  # TODO
+
+
+def read_fans(fans, chip):
+    """Each listed fan's fanN_input (rpm) and pwmN_enable (2 automatic, 1 manual) from the hwmon
+    whose name is chip."""
+    return []  # TODO
+
+
+def read_meminfo():
+    """MemTotal, MemAvailable, SwapTotal, SwapFree from /proc/meminfo, in bytes. RAM in use =
+    total - available (without the file cache)."""
+    return None  # TODO
+
+
+def read_diskstats(devices):
+    """Sectors read and written per disk from /proc/diskstats (rates = difference between rounds;
+    a busy disk also counts for the power estimate)."""
+    return None  # TODO
+
+
+def read_net(interfaces):
+    """Bytes received and sent per interface from /proc/net/dev."""
+    return None  # TODO
+
+
+def read_uptime():
+    """Seconds since boot, /proc/uptime."""
+    return None  # TODO
+
+
+class Gpu:
+    """One long-running `nvidia-smi --query-gpu=temperature.gpu,utilization.gpu,pstate
+    --format=csv,noheader,nounits -l N`, read line by line in a thread (D6: no new nvidia-smi
+    every round). latest() gives the last line, or None if it is older than two rounds."""
+
+    def __init__(self, interval_s):
+        self.interval_s = interval_s
+        self.last = None
+
+    def start(self):
+        pass  # TODO
+
+    def latest(self):
+        return None  # TODO
+
+
+# --- sources: medium tier (60 s) ------------------------------------------------------------------
+
+def read_disk(dev):
+    """`smartctl -n standby -j -A dev`: power state and temperature. Exit code 2 with
+    -n standby = the disk is asleep: it is not woken (D5) and its temperature is unknown."""
+    return None  # TODO
+
+
+def read_free(fs):
+    """Free and total bytes: `btrfs filesystem usage -b` (estimated free) on Btrfs, statvfs
+    otherwise."""
+    return None  # TODO
+
+
+def read_containers():
+    """`docker ps -aq` and `docker inspect`: state, health and restart policy of every container.
+    One that should run (restart policy always or unless-stopped) but doesn't is critical; one
+    unhealthy or restarting is a warning."""
+    return None  # TODO
+
+
+# --- sources: slow tier (1 h) ---------------------------------------------------------------------
+
+def read_unit_result(unit):
+    """`systemctl show unit -p Result,ExecMainExitTimestamp`. Empty after a reboot until the unit
+    runs again: the state folder keeps the last one seen."""
+    return None  # TODO
+
+
+def read_reboot_required():
+    """/run/reboot-required and .pkgs (written by unattended-upgrades' kernel hook)."""
+    return None  # TODO
+
+
+# --- energy (D9) and the shutdown marker (D10) ----------------------------------------------------
+
+class Energy:
+    """Power is added up every round in memory and saved hourly (and when the service stops) as one
+    total per day: STATE/energy, lines "YYYY-MM-DD kWh". Today, this month and this year are sums of
+    those days."""
+
+    def __init__(self, state_dir):
+        self.path = os.path.join(state_dir, "energy")
+        self.days = {}
+
+    def load(self):
+        pass  # TODO
+
+    def add(self, watts, seconds, day):
+        pass  # TODO
+
+    def save(self):
+        pass  # TODO
+
+    def totals(self, today):
+        return None  # TODO
+
+
+def mark_boot(state_dir):
+    """At boot: if the marker still says "running", the last shutdown was unclean; keep that, with
+    the "last seen alive" time, for the sidebar. Then write "running"."""
+    raise NotImplementedError  # TODO
+
+
+def mark_clean(state_dir):
+    """At a normal shutdown or reboot: write "clean" and the time."""
+    raise NotImplementedError  # TODO
+
+
+# --- power estimate (D8) --------------------------------------------------------------------------
+
+def estimate_power(s, cpu_w, gpu, disks):
+    """(CPU measured + GPU from load and P-state + HDDs by state + the rest) / PSU efficiency, in W."""
+    return None  # TODO
+
+
+# --- collector ------------------------------------------------------------------------------------
+
+class Collector:
+    """Keeps the previous counters between rounds and the latest snapshot of each tier."""
+
+    def __init__(self, settings):
+        self.s = settings
+        self.fast_part = {}
+        self.medium_part = {}
+        self.slow_part = {}
+
+    def fast(self, now):
+        pass  # TODO: cpu, gpu, disk r/w, network, cpu/gpu temperature, fans, power, memory
+
+    def medium(self, now):
+        pass  # TODO: disk temperatures and sleep, free space, containers
+
+    def slow(self, now):
+        pass  # TODO: backup, disk health, reboot required, last shutdown, energy saved, last seen
+
+    def snapshot(self, now):
+        snap = {"version": VERSION, "updated": int(time.time())}
+        snap.update(self.slow_part)
+        snap.update(self.medium_part)
+        snap.update(self.fast_part)
+        snap["worst"], snap["counts"] = worst_and_counts(snap)
+        return snap
+
+
+def write_atomic(path, data):
+    """Write to a temporary file in the same folder, then rename: Caddy never serves half a file."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, separators=(",", ":"))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def run(settings):
+    c = Collector(settings)
+    fast, medium, slow = (int(num(settings, k)) for k in ("FAST_S", "MEDIUM_S", "SLOW_S"))
+    next_medium = next_slow = 0.0
+    while True:
+        now = time.monotonic()
+        c.fast(now)
+        if now >= next_medium:
+            c.medium(now)
+            next_medium = now + medium
+        if now >= next_slow:
+            c.slow(now)
+            next_slow = now + slow
+        write_atomic(OUTPUT, c.snapshot(now))
+        time.sleep(max(0.5, fast - (time.monotonic() - now)))
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "run"
+    if cmd == "mark-boot":
+        return mark_boot(STATE)
+    if cmd == "mark-clean":
+        return mark_clean(STATE)
+    if cmd not in ("once", "run"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    settings = load_settings()
+    if cmd == "once":
+        c = Collector(settings)
+        now = time.monotonic()
+        c.slow(now)
+        c.medium(now)
+        c.fast(now)
+        json.dump(c.snapshot(now), sys.stdout, indent=2)
+        print()
+        return 0
+    return run(settings)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

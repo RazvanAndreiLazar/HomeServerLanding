@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "updated": 1797118265,
+  "worst": "ok",
+  "counts": { "warn": 0, "crit": 0 },
+  "system": {
+    "uptime_s": 99141,
+    "shutdown": { "clean": true, "at": 1797016920, "down_s": null, "level": "ok" },
+    "reboot": { "required": false, "packages": [], "level": "ok" }
+  },
+  "power": {
+    "now_w": 42,
+    "today_kwh": 0.98,
+    "month_kwh": 12.4,
+    "year_kwh": 371,
+    "counting_since": "2026-01-01"
+  },
+  "hardware": [
+    { "id": "cpu", "label": "CPU", "kind": "cpu",
+      "temp_c": { "v": 31, "level": "ok" }, "load_pct": { "v": 6, "level": "ok", "high_for_s": 0 } },
+    { "id": "gpu", "label": "GPU", "kind": "gpu",
+      "temp_c": { "v": 29, "level": "ok" }, "load_pct": { "v": 0, "level": "ok" } },
+    { "id": "system", "label": "SSD", "kind": "ssd", "asleep": false,
+      "temp_c": { "v": 36, "level": "ok" }, "read_mbs": 0.1, "write_mbs": 1.4 },
+    { "id": "data", "label": "Data", "kind": "hdd", "asleep": false,
+      "temp_c": { "v": 38, "level": "ok" }, "read_mbs": 0.0, "write_mbs": 0.0 },
+    { "id": "backup", "label": "Backup", "kind": "hdd", "asleep": true,
+      "temp_c": null, "read_mbs": 0.0, "write_mbs": 0.0 }
+  ],
+  "fans": [
+    { "n": 1, "label": "CPU", "rpm": 1205, "mode": "auto", "level": "ok" },
+    { "n": 2, "label": "System 1", "rpm": 1019, "mode": "auto", "level": "ok" },
+    { "n": 3, "label": "System 2", "rpm": 1015, "mode": "auto", "level": "ok" }
+  ],
+  "memory": {
+    "ram": { "used_pct": 60, "used_b": 9986000000, "total_b": 16642000000, "level": "ok" },
+    "swap": { "used_pct": 7, "used_b": 429000000, "total_b": 6013000000, "level": "ok" }
+  },
+  "network": [
+    { "label": "Total", "down_mbit": 2.4, "up_mbit": 0.6 },
+    { "label": "Tailscale", "down_mbit": 0.3, "up_mbit": 0.2 }
+  ],
+  "filesystems": [
+    { "path": "/", "label": "/", "free_pct": 20, "free_b": 2470000000, "size_b": 12880000000, "level": "ok" },
+    { "path": "/var", "label": "/var", "free_pct": 39, "free_b": 1610000000, "size_b": 4080000000, "level": "ok" },
+    { "path": "/home", "label": "/home", "free_pct": 55, "free_b": 51540000000, "size_b": 94490000000, "level": "ok" },
+    { "path": "/srv/data", "label": "Data", "free_pct": 97, "free_b": 3958000000000, "size_b": 4000000000000, "level": "ok" },
+    { "path": "/srv/backup", "label": "Backup", "free_pct": 97, "free_b": 3955000000000, "size_b": 4000000000000, "level": "ok" }
+  ],
+  "backup": { "at": 1797048626, "result": "success", "level": "ok" },
+  "disk_health": { "at": 1797066172, "result": "success", "level": "ok" },
+  "containers": { "running": 25, "total": 25, "problems": [], "level": "ok" }
+}

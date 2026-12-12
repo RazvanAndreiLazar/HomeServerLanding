@@ -1,0 +1,16 @@
+[Unit]
+Description=Marks clean shutdowns, so the sidebar can tell a crash or power loss (D10)
+Documentation=file:///usr/local/sbin/server-status
+# Stopped (ExecStop runs) before /var is unmounted at shutdown.
+After=local-fs.target
+RequiresMountsFor=/var/lib/server-status
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/server-status mark-boot
+ExecStop=/usr/local/sbin/server-status mark-clean
+StateDirectory=server-status
+
+[Install]
+WantedBy=multi-user.target
