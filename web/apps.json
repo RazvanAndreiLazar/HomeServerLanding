@@ -45,7 +45,8 @@
     "name": "Vaultwarden",
     "icon": "🔐",
     "description": "Passwords",
-    "url": "https://vaultwarden.{tailnet}"
+    "url": "https://vaultwarden.{tailnet}",
+    "checkUrl": "https://vaultwarden.{tailnet}/favicon.ico"
   },
   {
     "id": "jellyfin",

@@ -49,10 +49,12 @@ function renderApp(app, loggedIn) {
     card.append(lan);
   }
   grid.append(card);
-  check(app.url, dot);
+  check(app.checkUrl || app.url, dot);
 }
 
-// Rough reachability check: an opaque response means the host answered.
+// Rough reachability check: an opaque response means the host answered. A response with
+// Cross-Origin-Resource-Policy: same-origin is blocked and looks the same as a failure, so such
+// apps set checkUrl to a path without that header.
 async function check(url, dot) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 5000);

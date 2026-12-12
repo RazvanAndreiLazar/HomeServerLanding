@@ -79,6 +79,7 @@ Add an entry to `web/apps.json`. No restart needed.
 |---|---|
 | `id`, `name`, `icon`, `description` | Shown on the tile (`icon` is an emoji) |
 | `url` | Where the tile links for logged-in users; also used for the status dot |
+| `checkUrl` | Optional: URL for the status dot instead of `url`. Needed when `url` answers with `Cross-Origin-Resource-Policy: same-origin` (the browser blocks it and the dot shows down); point it at a path without that header, e.g. Vaultwarden's `/favicon.ico` |
 | `guestUrl` | Optional: link for visitors who aren't logged in |
 | `lanUrl` | Optional: "Open on home network" link; omitted when `LAN_IP` is empty |
 | `logoutUrl` | Optional: receives a blind `POST` with the app's cookies on "Log Out" |
