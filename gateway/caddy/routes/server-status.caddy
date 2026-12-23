@@ -1,0 +1,16 @@
+# The server status behind the landing page's sidebar (server-status/, web/assets/status.js).
+# The collector writes /run/server-status/status.json on the host every 5 s; docker-compose.yml
+# mounts that folder read-only at /srv/server-status. Login required: needs the access_control
+# rule for ^/server-status\.json$ in gateway/authelia/config/configuration.yml (any logged-in user).
+# A missing file (collector stopped) gives 404, and the sidebar greys out.
+# route: run in the written order. Caddy otherwise rewrites before forward_auth, and Authelia
+# would be asked about /status.json, which has no rule (403).
+handle /server-status.json {
+	route {
+		import protected
+		header Cache-Control no-store
+		root * /srv/server-status
+		rewrite * /status.json
+		file_server
+	}
+}

@@ -7,11 +7,13 @@
 <title>Home Server</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/theme.css">
+<link rel="stylesheet" href="/assets/status.css">
 <style>
   #auth-btn { visibility: hidden; }    /* shown once the login state is known */
 </style>
 </head>
 <body>
+<div class="page">
 <main>
   <header>
     <div>
@@ -23,7 +25,10 @@
   <section class="grid" id="apps" aria-label="Applications"></section>
   <footer>Reachable only inside the tailnet. Dots show whether each app answered just now.</footer>
 </main>
+<aside class="status" id="status" aria-label="Server status" hidden></aside>
+</div>
 <script src="/assets/common.js"></script>
 <script src="/assets/landing.js"></script>
+<script src="/assets/status.js"></script>
 </body>
 </html>
