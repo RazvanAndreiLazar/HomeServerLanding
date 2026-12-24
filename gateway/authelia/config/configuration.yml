@@ -40,6 +40,11 @@ access_control:
       resources:
         - '^/me$'
       policy: 'one_factor'
+    # Landing page: the server status sidebar (gateway/caddy/routes/server-status.caddy, server-status/); any logged-in user
+    - domain: '{{ env "SERVER_NAME" }}'
+      resources:
+        - '^/server-status\.json$'
+      policy: 'one_factor'
 
 session:
   cookies:

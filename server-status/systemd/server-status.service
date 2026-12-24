@@ -1,0 +1,22 @@
+[Unit]
+Description=Server status for the landing page's sidebar (JSON in /run/server-status)
+Documentation=file:///usr/local/sbin/server-status
+After=local-fs.target docker.service smartmontools.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/server-status
+Restart=always
+RestartSec=10
+# Root for the CPU's energy counter, smartctl, btrfs and the Docker socket. Everything else is
+# read-only; it writes only its JSON (RAM) and its state folder.
+Nice=10
+ProtectSystem=strict
+# read-only, not yes: yes hides /home behind an empty tmpfs, and its free space would be wrong.
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/run/server-status /var/lib/server-status
+StateDirectory=server-status
+
+[Install]
+WantedBy=multi-user.target

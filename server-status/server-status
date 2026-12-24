@@ -1,0 +1,903 @@
+#!/usr/bin/python3
+"""Server status for the landing page's sidebar (docs/monitoring-sidebar.md).
+
+Installed by server-status/scripts/setup.sh as /usr/local/sbin/server-status.
+
+  server-status              collect in three tiers (5 s, 60 s, 1 h) and keep writing the JSON
+                             (what server-status.service runs)
+  server-status once         collect everything once and print the JSON (to check by hand)
+  server-status mark-boot    at boot: note whether the last shutdown was clean, then mark "running"
+  server-status mark-clean   at a normal shutdown or reboot: mark "clean"
+
+The JSON goes to RAM (/run), never to the SSD. Only the hourly tier writes to the state folder:
+the energy per day, the last backup and disk-health results, and the "last seen alive" time.
+Standard library only.
+"""
+
+import json
+import os
+import datetime
+import glob
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+ENV = os.environ.get
+CONFIG = ENV("SERVER_STATUS_CONFIG", "/etc/server-status/server-status.env")
+STATE = ENV("SERVER_STATUS_STATE", "/var/lib/server-status")
+OUTPUT = ENV("SERVER_STATUS_OUTPUT", "/run/server-status/status.json")
+SYS = ENV("SERVER_STATUS_SYS", "/sys")      # fake trees in the tests
+PROC = ENV("SERVER_STATUS_PROC", "/proc")
+RUN = ENV("SERVER_STATUS_RUN", "/run")
+
+VERSION = 1
+
+
+# --- settings -------------------------------------------------------------------------------------
+
+def read_env(path):
+    """KEY=value lines as written in disk-health.env and server-status.env: bare, 'single' or
+    "double" quoted, a double-quoted value may span lines. Comments and blank lines are skipped.
+    Nothing is expanded or run."""
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    pos = 0
+    pattern = re.compile(r"""^[ \t]*([A-Za-z_][A-Za-z0-9_]*)=("([^"]*)"|'([^']*)'|([^\s#]*))""", re.M)
+    for m in pattern.finditer(text):
+        if m.start() < pos:
+            continue
+        key = m.group(1)
+        out[key] = next(g for g in (m.group(3), m.group(4), m.group(5)) if g is not None)
+        pos = m.end()
+    return out
+
+
+def table(value):
+    """A multi-line setting as rows of words, without blank lines and comments."""
+    rows = []
+    for line in value.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            rows.append(line.split())
+    return rows
+
+
+def load_settings(path=CONFIG):
+    """server-status.env plus what it takes from disk-health.env (disks, temperature levels)."""
+    s = read_env(path)
+    dh = read_env(s.get("DISK_HEALTH_CONFIG", "/etc/disk-health/disk-health.env"))
+    labels = {row[0]: " ".join(row[1:]) for row in table(s.get("DISK_LABELS", ""))}
+    disks = []
+    for row in table(dh.get("DISKS", "")):
+        name, kind, _week, dev = row[:4]
+        disks.append({"id": name, "kind": kind, "dev": dev, "label": labels.get(name, name)})
+    order = list(labels)
+    disks.sort(key=lambda d: order.index(d["id"]) if d["id"] in order else len(order))
+    s["disks"] = disks
+    for k, default in (("HDD_TEMP_WARN", 50), ("HDD_TEMP_CRIT", 55),
+                       ("SSD_TEMP_WARN", 60), ("SSD_TEMP_CRIT", 70)):
+        s[k] = dh.get(k, str(default))
+    s["fans"] = [{"n": int(r[0]), "label": " ".join(r[1:]) or f"fan{r[0]}"}
+                 for r in table(s.get("FANS", ""))]
+    s["filesystems"] = [{"path": r[0], "label": " ".join(r[1:]) or r[0]}
+                        for r in table(s.get("FILESYSTEMS", ""))]
+    return s
+
+
+def num(s, key):
+    return float(s[key])
+
+
+# --- levels (D11) ---------------------------------------------------------------------------------
+
+def level(value, warn=None, crit=None, below=False):
+    """'ok', 'warn' or 'crit' for a value against its levels (below=True: low is bad)."""
+    if value is None:
+        return "ok"
+    worse = (lambda v, t: v < t) if below else (lambda v, t: v >= t)
+    if crit is not None and worse(value, crit):
+        return "crit"
+    if warn is not None and worse(value, warn):
+        return "warn"
+    return "ok"
+
+
+def worst_and_counts(snapshot):
+    """The worst level anywhere in the snapshot (the dot on the phone's button) and how many
+    values are at each level (the line under the sidebar's title)."""
+    counts = {"warn": 0, "crit": 0}
+
+    def walk(x):
+        if isinstance(x, dict):
+            if x.get("level") in counts:
+                counts[x["level"]] += 1
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(snapshot)
+    worst = "crit" if counts["crit"] else "warn" if counts["warn"] else "ok"
+    return worst, counts
+
+
+# --- running commands -----------------------------------------------------------------------------
+# Every external command goes through command(), found on PATH (the tests put fakes first on PATH).
+
+def command(args, timeout=30):
+    """Run args, return (exit code, stdout as text). (None, "") if the program is missing or times
+    out. stderr is discarded. Never raises."""
+    try:
+        r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    return r.returncode, r.stdout.decode("utf-8", "replace")
+
+
+def kernel_name(dev):
+    """The kernel's name for a disk given as a /dev/disk/by-id path: basename of its realpath
+    ("/dev/disk/by-id/ata-X" -> "sda")."""
+    return os.path.basename(os.path.realpath(dev))
+
+
+def read_file(path):
+    """Text of a file, stripped, or None if it can't be read."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def hwmon_dir(match):
+    """The first hwmon folder under SYS/class/hwmon whose name file satisfies match(name)."""
+    for d in sorted(glob.glob(os.path.join(SYS, "class", "hwmon", "hwmon*"))):
+        name = read_file(os.path.join(d, "name"))
+        if name is not None and match(name):
+            return d
+    return None
+
+
+# --- sources: fast tier (5 s) ---------------------------------------------------------------------
+# Plain reads of /proc and /sys: no side effects on the hardware (D6). Every reader uses the module
+# globals SYS / PROC / RUN at call time (the tests point them at fake trees) and returns None (or
+# leaves an entry out) when a file is missing or unreadable, never raises.
+
+def read_cpu_times():
+    """(busy, total) jiffies from the "cpu " line of PROC/stat. total = user + nice + system + idle
+    + iowait + irq + softirq + steal (the first 8 numbers); busy = total - idle - iowait.
+    Load % between two rounds = 100 * d(busy) / d(total)."""
+    text = read_file(os.path.join(PROC, "stat"))
+    if text is None:
+        return None
+    for line in text.splitlines():
+        if line.startswith("cpu "):
+            try:
+                n = [int(x) for x in line.split()[1:9]]
+            except ValueError:
+                return None
+            if len(n) < 8:
+                return None
+            total = sum(n)
+            return total - n[3] - n[4], total
+    return None
+
+
+def read_cpu_temp():
+    """Package temperature in °C (float), temp1_input / 1000 of the hwmon under SYS/class/hwmon
+    whose name file is "coretemp"."""
+    d = hwmon_dir(lambda n: n == "coretemp")
+    raw = read_file(os.path.join(d, "temp1_input")) if d else None
+    try:
+        return int(raw) / 1000
+    except (TypeError, ValueError):
+        return None
+
+
+def read_rapl_energy_uj():
+    """(energy_uj, max_energy_range_uj) of SYS/class/powercap/intel-rapl:0 (root only). The counter
+    wraps at max_energy_range_uj: a smaller reading than last round means it wrapped once.
+    CPU watts = d(energy_uj) / 1e6 / d(seconds)."""
+    base = os.path.join(SYS, "class", "powercap", "intel-rapl:0")
+    try:
+        return (int(read_file(os.path.join(base, "energy_uj"))),
+                int(read_file(os.path.join(base, "max_energy_range_uj"))))
+    except (TypeError, ValueError):
+        return None
+
+
+def read_fans(fans, chip):
+    """One dict per listed fan, in the listed order: {"n", "label", "rpm", "mode", "level"}.
+    From the hwmon under SYS/class/hwmon whose name is chip or starts with chip + "_" (the it87
+    driver adds an address: "it8686_30040607"). rpm = int(fanN_input). mode from pwmN_enable:
+    1 -> "manual", 0 (full speed) -> "manual", 2 or more -> "auto", missing -> None.
+    level "crit" when rpm == 0, else "ok". Missing chip or file: rpm / mode None, level "ok"."""
+    d = hwmon_dir(lambda n: n == chip or n.startswith(chip + "_"))
+    out = []
+    for f in fans:
+        n = f["n"]
+        rpm = mode = None
+        if d:
+            try:
+                rpm = int(read_file(os.path.join(d, f"fan{n}_input")))
+            except (TypeError, ValueError):
+                pass
+            try:
+                enable = int(read_file(os.path.join(d, f"pwm{n}_enable")))
+                mode = "auto" if enable >= 2 else "manual"
+            except (TypeError, ValueError):
+                pass
+        out.append({"n": n, "label": f["label"], "rpm": rpm, "mode": mode,
+                    "level": "crit" if rpm == 0 else "ok"})
+    return out
+
+
+def read_meminfo():
+    """{"MemTotal", "MemAvailable", "SwapTotal", "SwapFree"} from PROC/meminfo, in bytes (the file
+    says kB = 1024 bytes). RAM in use = total - available (without the file cache)."""
+    text = read_file(os.path.join(PROC, "meminfo"))
+    if text is None:
+        return None
+    out = {}
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+            try:
+                out[key] = int(rest.split()[0]) * 1024
+            except (IndexError, ValueError):
+                return None
+    return out if len(out) == 4 else None
+
+
+def read_diskstats(names):
+    """{name: (sectors_read, sectors_written)} from PROC/diskstats (fields 6 and 10 of a line,
+    counting from 1; the name is field 3) for each kernel name in names ("sda"). A sector is 512
+    bytes whatever the disk. Names not found are left out."""
+    text = read_file(os.path.join(PROC, "diskstats"))
+    if text is None:
+        return None
+    out = {}
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) >= 10 and f[2] in names:
+            try:
+                out[f[2]] = (int(f[5]), int(f[9]))
+            except ValueError:
+                pass
+    return out
+
+
+def read_net(interfaces):
+    """{interface: (rx_bytes, tx_bytes)} from PROC/net/dev (first and ninth number after "name:").
+    Interfaces not found are left out."""
+    text = read_file(os.path.join(PROC, "net", "dev"))
+    if text is None:
+        return None
+    out = {}
+    for line in text.splitlines():
+        name, sep, rest = line.partition(":")
+        f = rest.split()
+        if sep and name.strip() in interfaces and len(f) >= 9:
+            try:
+                out[name.strip()] = (int(f[0]), int(f[8]))
+            except ValueError:
+                pass
+    return out
+
+
+def read_uptime():
+    """Seconds since boot (float), first number of PROC/uptime."""
+    raw = read_file(os.path.join(PROC, "uptime"))
+    try:
+        return float(raw.split()[0])
+    except (AttributeError, IndexError, ValueError):
+        return None
+
+
+def parse_gpu_line(line):
+    """One line of nvidia-smi's CSV output ("29, 0, P8") as {"temp_c": int, "load_pct": int,
+    "pstate": "P8"}. None if it doesn't parse (e.g. "[N/A]")."""
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) != 3 or not parts[2]:
+        return None
+    try:
+        return {"temp_c": int(parts[0]), "load_pct": int(parts[1]), "pstate": parts[2]}
+    except ValueError:
+        return None
+
+
+class Gpu:
+    """One long-running `nvidia-smi --query-gpu=temperature.gpu,utilization.gpu,pstate
+    --format=csv,noheader,nounits -l <interval_s>`, its lines read in a daemon thread (D6: no new
+    nvidia-smi every round). If nvidia-smi is missing or exits, it is started again after 60 s.
+    latest(now) gives the last parsed line (parse_gpu_line), or None if there is none or it is
+    older than 2 * interval_s (now and the arrival times are time.monotonic())."""
+
+    def __init__(self, interval_s):
+        self.interval_s = interval_s
+        self.last = None        # (time.monotonic() of arrival, parsed line)
+
+    def start(self):
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        args = ["nvidia-smi", "--query-gpu=temperature.gpu,utilization.gpu,pstate",
+                "--format=csv,noheader,nounits", "-l", str(int(self.interval_s))]
+        while True:
+            try:
+                p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True)
+                for line in p.stdout:
+                    parsed = parse_gpu_line(line)
+                    if parsed:
+                        self.last = (time.monotonic(), parsed)
+                p.wait()
+            except (OSError, ValueError):
+                pass
+            time.sleep(60)
+
+    def latest(self, now):
+        last = self.last
+        if last is None or now - last[0] > 2 * self.interval_s:
+            return None
+        return last[1]
+
+
+# --- sources: medium tier (60 s) ------------------------------------------------------------------
+
+def read_disk(dev):
+    """`smartctl -n standby,3 -j -A dev` (D5: exits without waking a sleeping disk).
+    Exit code 3 -> {"asleep": True, "temp_c": None}.
+    Bit 0 or 1 of the exit code set (can't read the disk) or no JSON -> None.
+    Otherwise (other bits are SMART warnings, ignored here) -> {"asleep": False,
+    "temp_c": int(json["temperature"]["current"]) or None if missing}."""
+    code, out = command(["smartctl", "-n", "standby,3", "-j", "-A", dev])
+    if code is None:
+        return None
+    if code == 3:
+        return {"asleep": True, "temp_c": None}
+    if code & 3:
+        return None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None
+    try:
+        temp = int(data["temperature"]["current"])
+    except (KeyError, TypeError, ValueError):
+        temp = None
+    return {"asleep": False, "temp_c": temp}
+
+
+def read_free(path):
+    """(free_b, size_b) of the file system mounted at path. Btrfs (type in PROC/mounts, the entry
+    whose mount point is path): `btrfs filesystem usage -b path`, "Free (estimated):" (first
+    number) and "Device size:". Others: os.statvfs (free = f_bavail * f_frsize, the space a normal
+    user can use; size = f_blocks * f_frsize). None if it can't be read."""
+    fstype = None
+    for line in (read_file(os.path.join(PROC, "mounts")) or "").splitlines():
+        f = line.split()
+        if len(f) >= 3 and f[1].replace("\\040", " ") == path:
+            fstype = f[2]
+    if fstype == "btrfs":
+        code, out = command(["btrfs", "filesystem", "usage", "-b", path])
+        free = re.search(r"Free \(estimated\):\s+(\d+)", out)
+        size = re.search(r"Device size:\s+(\d+)", out)
+        if code != 0 or not free or not size:
+            return None
+        return int(free.group(1)), int(size.group(1))
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+
+
+def read_containers():
+    """`docker ps -aq`, then `docker inspect <ids>` (JSON list). For every container: name
+    (.Name without the leading "/"), .State.Status, .State.Health.Status (if any),
+    .HostConfig.RestartPolicy.Name. Returns {"running": n with Status "running", "total": n,
+    "problems": [{"name", "problem", "severity"}], "level"}.
+      problem "stopped", severity "crit": restart policy "always" or "unless-stopped" and Status
+          is neither "running" nor "restarting"
+      problem "restarting", severity "warn": Status "restarting"
+      problem "unhealthy", severity "warn": running but health "unhealthy"
+    One problem per container (the first that applies, in that order); problems sorted by name.
+    level = worst severity, "ok" without problems. (The items say "severity", not "level", so the
+    problem count under the sidebar's title counts the containers line once.)
+    No containers -> running 0, total 0. None if docker fails."""
+    code, out = command(["docker", "ps", "-aq"])
+    if code != 0:
+        return None
+    ids = out.split()
+    items = []
+    if ids:
+        code, out = command(["docker", "inspect"] + ids)
+        if code != 0:
+            return None
+        try:
+            items = json.loads(out)
+        except ValueError:
+            return None
+    problems = []
+    running = 0
+    for c in items:
+        state = c.get("State") or {}
+        status = state.get("Status")
+        health = (state.get("Health") or {}).get("Status")
+        policy = (c.get("HostConfig") or {}).get("RestartPolicy", {}).get("Name")
+        name = (c.get("Name") or "").lstrip("/")
+        running += status == "running"
+        if policy in ("always", "unless-stopped") and status not in ("running", "restarting"):
+            problems.append({"name": name, "problem": "stopped", "severity": "crit"})
+        elif status == "restarting":
+            problems.append({"name": name, "problem": "restarting", "severity": "warn"})
+        elif status == "running" and health == "unhealthy":
+            problems.append({"name": name, "problem": "unhealthy", "severity": "warn"})
+    problems.sort(key=lambda p: p["name"])
+    severities = {p["severity"] for p in problems}
+    lvl = "crit" if "crit" in severities else "warn" if severities else "ok"
+    return {"running": running, "total": len(items), "problems": problems, "level": lvl}
+
+
+# --- sources: slow tier (1 h) ---------------------------------------------------------------------
+
+def read_unit_result(unit):
+    """`systemctl show --timestamp=unix -p Result,ExecMainExitTimestamp unit` ->
+    {"result": "success" | "exit-code" | ..., "at": epoch int}. ExecMainExitTimestamp is "@1797048626";
+    it is empty when the unit hasn't run since boot -> None (systemd forgets at reboot; the state
+    folder keeps the last one seen). None if systemctl fails."""
+    code, out = command(["systemctl", "show", "--timestamp=unix",
+                         "-p", "Result,ExecMainExitTimestamp", unit])
+    if code != 0:
+        return None
+    props = dict(line.partition("=")[::2] for line in out.splitlines())
+    stamp = props.get("ExecMainExitTimestamp", "").strip().lstrip("@")
+    if not stamp.isdigit():
+        return None
+    return {"result": props.get("Result", "").strip(), "at": int(stamp)}
+
+
+def read_reboot_required():
+    """{"required": bool, "packages": [names]}: RUN/reboot-required exists; RUN/reboot-required.pkgs
+    lists one package per line (missing file -> [])."""
+    required = os.path.exists(os.path.join(RUN, "reboot-required"))
+    pkgs = read_file(os.path.join(RUN, "reboot-required.pkgs")) or ""
+    return {"required": required, "packages": [p.strip() for p in pkgs.splitlines() if p.strip()]}
+
+
+# --- energy (D9) and the shutdown marker (D10) ----------------------------------------------------
+# State folder files (all small text, written atomically via a temporary file and rename):
+#   energy         one "YYYY-MM-DD kWh" line per day, sorted
+#   marker         "running <epoch>" (written at boot) or "clean <epoch>" (at a normal shutdown)
+#   alive          "<epoch>": last time the collector was seen running (hourly)
+#   last-shutdown  JSON {"clean": bool|None, "at": epoch|None, "down_s": int|None}, from mark-boot
+#   units          JSON {"backup": {"result", "at"}, "disk_health": {"result", "at"}}: last seen
+
+def write_text(path, text):
+    """Small state file, written to a temporary file and renamed."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+class Energy:
+    """Power is added up every round in memory and saved hourly (and when the service stops) as one
+    total per day in state_dir/energy. Today, this month and this year are sums of those days."""
+
+    def __init__(self, state_dir):
+        self.path = os.path.join(state_dir, "energy")
+        self.days = {}          # "YYYY-MM-DD" -> kWh (float)
+
+    def load(self):
+        """Read the file into days. Missing file -> empty; bad lines skipped."""
+        self.days = {}
+        for line in (read_file(self.path) or "").splitlines():
+            f = line.split()
+            try:
+                datetime.date.fromisoformat(f[0])
+                self.days[f[0]] = float(f[1])
+            except (IndexError, ValueError):
+                pass
+
+    def add(self, watts, seconds, day):
+        """Add watts * seconds (as kWh) to day ("YYYY-MM-DD")."""
+        self.days[day] = self.days.get(day, 0.0) + watts * seconds / 3.6e6
+
+    def save(self):
+        """Write all days, sorted, 4 decimals, atomically."""
+        write_text(self.path, "".join(f"{d} {self.days[d]:.4f}\n" for d in sorted(self.days)))
+
+    def totals(self, today):
+        """For today (a datetime.date): {"today_kwh": round 2, "month_kwh": round 1,
+        "year_kwh": round 0 as int, "counting_since": first day in days, or today if none}."""
+        day = today.isoformat()
+        month = sum(v for d, v in self.days.items() if d[:7] == day[:7])
+        year = sum(v for d, v in self.days.items() if d[:4] == day[:4])
+        return {"today_kwh": round(self.days.get(day, 0.0), 2), "month_kwh": round(month, 1),
+                "year_kwh": int(round(year)),
+                "counting_since": min(self.days) if self.days else day}
+
+
+def mark_boot(state_dir, now=None, uptime_s=None):
+    """At boot (now defaults to time.time(), uptime_s to read_uptime()). boot = now - uptime_s.
+      marker "clean <t>"            -> last-shutdown {"clean": True,  "at": t, "down_s": boot - t}
+      marker "running <t>" (crash)  -> {"clean": False, "at": the alive time if newer than t else t,
+                                        "down_s": boot - at}
+      no marker (first install)     -> {"clean": None, "at": None, "down_s": None}
+    down_s is an int, never below 0. Then write marker "running <now>". Returns 0."""
+    now = time.time() if now is None else now
+    if uptime_s is None:
+        uptime_s = read_uptime() or 0
+    boot = now - uptime_s
+    result = {"clean": None, "at": None, "down_s": None}
+    parts = (read_file(os.path.join(state_dir, "marker")) or "").split()
+    try:
+        kind, at = parts[0], int(float(parts[1]))
+    except (IndexError, ValueError):
+        kind = at = None
+    if kind in ("clean", "running"):
+        if kind == "running":
+            try:
+                at = max(at, int(float(read_file(os.path.join(state_dir, "alive")))))
+            except (TypeError, ValueError):
+                pass
+        result = {"clean": kind == "clean", "at": at, "down_s": max(0, int(boot - at))}
+    write_text(os.path.join(state_dir, "last-shutdown"), json.dumps(result))
+    write_text(os.path.join(state_dir, "marker"), f"running {int(now)}\n")
+    return 0
+
+
+def mark_clean(state_dir, now=None):
+    """At a normal shutdown or reboot: write marker "clean <now>". Returns 0."""
+    now = time.time() if now is None else now
+    write_text(os.path.join(state_dir, "marker"), f"clean {int(now)}\n")
+    return 0
+
+
+# --- power estimate (D8) --------------------------------------------------------------------------
+
+def estimate_power(s, cpu_w, gpu, hdds):
+    """Estimated power at the wall in W (float), or None if cpu_w is None (no RAPL: no estimate).
+      GPU: POWER_GPU_IDLE_W + (POWER_GPU_MAX_W - POWER_GPU_IDLE_W) * load_pct / 100; gpu is
+           parse_gpu_line's dict, or None -> POWER_GPU_IDLE_W. (The P-state is not used yet.)
+      hdds: one {"asleep": bool|None, "busy": bool} per HDD (SSDs are part of the rest):
+           asleep -> POWER_HDD_ASLEEP_W, else busy -> POWER_HDD_BUSY_W, else POWER_HDD_IDLE_W.
+      (cpu_w + GPU + HDDs + POWER_REST_W) / POWER_PSU_EFFICIENCY. s holds the settings as strings."""
+    if cpu_w is None:
+        return None
+    gpu_idle, gpu_max = num(s, "POWER_GPU_IDLE_W"), num(s, "POWER_GPU_MAX_W")
+    watts = gpu_idle + (gpu_max - gpu_idle) * gpu["load_pct"] / 100 if gpu else gpu_idle
+    for h in hdds:
+        if h.get("asleep"):
+            watts += num(s, "POWER_HDD_ASLEEP_W")
+        elif h.get("busy"):
+            watts += num(s, "POWER_HDD_BUSY_W")
+        else:
+            watts += num(s, "POWER_HDD_IDLE_W")
+    return (cpu_w + watts + num(s, "POWER_REST_W")) / num(s, "POWER_PSU_EFFICIENCY")
+
+
+# --- collector ------------------------------------------------------------------------------------
+
+class Collector:
+    """Keeps the previous counters between rounds and the latest values of each tier;
+    snapshot() puts them together as the JSON of status.example.json (same keys, same order of
+    hardware rows: cpu, gpu, then the disks in settings order; fans, network and filesystems in
+    settings order).
+
+    Collector(settings, gpu=None, state_dir=None): gpu is anything with latest(now) (default: a
+    started Gpu(FAST_S)); state_dir defaults to STATE. `now` is time.monotonic() (rates and how long
+    the CPU load has been high); wall-clock times come from self.wall() (time.time, replaced in
+    the tests).
+
+    fast(now): CPU load and temperature, GPU, disk read/write in MB/s (1e6 bytes), network in Mbit/s
+    (1e6 bits) per configured interface (labels "Total" for NET_TOTAL and "Tailscale" for
+    NET_TAILSCALE, an interface not found is left out), fans, RAM/swap, uptime, power now (W, int),
+    and adds power * elapsed time to Energy. Rates and CPU watts need two rounds: null in the first.
+    A disk counts as busy for the power estimate if it read or wrote anything since last round.
+      levels: CPU / GPU temperature by *_TEMP_WARN / *_TEMP_CRIT; CPU load "warn" once it has been
+      >= CPU_LOAD_WARN for CPU_LOAD_WARN_AFTER_S or more (high_for_s = seconds so far, 0 when below);
+      GPU load always "ok"; RAM used % (total - available) by RAM_*; swap used % by SWAP_* (0 when
+      there is no swap); used_pct and temperatures are rounded ints, MB/s and Mbit/s 1 decimal.
+    medium(now): disk sleep and temperature (read_disk; SSD / HDD levels from the *_TEMP_* settings
+      of the disk's kind; asleep -> "asleep": true, temp_c null), free space per file system (free_pct
+      rounded int, level by FREE_WARN / FREE_CRIT, below = bad; unreadable -> nulls, level "ok"),
+      containers (null if docker fails).
+    slow(now): backup and disk health (read_unit_result, falling back to the state file's last one;
+      a newer result is saved there), reboot required, last shutdown (from last-shutdown), saves
+      Energy and writes alive.
+      backup level: result not "success" -> crit; age > BACKUP_CRIT_H -> crit; > BACKUP_WARN_H ->
+        warn; never seen (at null) -> crit.
+      disk_health level: result not "success" -> crit; never seen or older than DISK_HEALTH_WARN_H
+        -> warn.
+      reboot level: required -> warn. shutdown level: clean is False and at is within
+        UNCLEAN_SHOW_DAYS -> warn, else ok.
+    stop(): save Energy and write alive; run() calls it on SIGTERM (the service stopping) before
+      exiting with 0.
+    snapshot(now): the whole JSON; "updated" = int(self.wall()); "worst" and "counts" from
+    worst_and_counts. Values not read yet are null.
+    """
+
+    def __init__(self, settings, gpu=None, state_dir=None):
+        self.s = settings
+        self.state_dir = state_dir or STATE
+        self.wall = time.time
+        if gpu is None:
+            gpu = Gpu(int(num(settings, "FAST_S")))
+            gpu.start()
+        self.gpu = gpu
+        self.energy = Energy(self.state_dir)
+        self.energy.load()
+        self.prev = None            # the last fast round: time, counters
+        self.high_since = None      # when the CPU load went to CPU_LOAD_WARN or more
+        self.v = {}                 # latest fast values
+        self.disk_state = {}        # id -> read_disk result
+        self.filesystems = None
+        self.containers = None
+        self.units = {}             # "backup" / "disk_health" -> {"result", "at"} or None
+        self.reboot = None
+        self.shutdown = None
+
+    def fast(self, now):
+        s, v, prev = self.s, self.v, self.prev
+        cpu = read_cpu_times()
+        rapl = read_rapl_energy_uj()
+        names = {d["id"]: kernel_name(d["dev"]) for d in s["disks"]}
+        iface = {k: s.get(k) for k in ("NET_TOTAL", "NET_TAILSCALE") if s.get(k)}
+        stats = read_diskstats(list(names.values())) or {}
+        net = read_net(list(iface.values())) or {}
+        dt = now - prev["now"] if prev else 0
+
+        load = None
+        if cpu and prev and prev["cpu"] and cpu[1] > prev["cpu"][1]:
+            load = 100 * (cpu[0] - prev["cpu"][0]) / (cpu[1] - prev["cpu"][1])
+        if load is not None and load >= num(s, "CPU_LOAD_WARN"):
+            if self.high_since is None:
+                self.high_since = now
+        elif load is not None:
+            self.high_since = None
+        v["cpu_load"] = load
+        v["high_for_s"] = int(now - self.high_since) if self.high_since is not None else 0
+        v["cpu_temp"] = read_cpu_temp()
+        v["gpu"] = self.gpu.latest(now)
+        v["fans"] = read_fans(s["fans"], s.get("FAN_CHIP", ""))
+        v["mem"] = read_meminfo()
+        v["uptime"] = read_uptime()
+
+        cpu_w = None
+        if rapl and prev and prev["rapl"] and dt > 0:
+            de = rapl[0] - prev["rapl"][0]
+            if de < 0:
+                de += rapl[1]
+            cpu_w = de / 1e6 / dt
+
+        v["disks"], busy = {}, {}
+        for d in s["disks"]:
+            cur, old = stats.get(names[d["id"]]), prev["stats"].get(names[d["id"]]) if prev else None
+            rates = (None, None)
+            if cur and old and dt > 0 and cur[0] >= old[0] and cur[1] >= old[1]:
+                rates = tuple(round((c - o) * 512 / 1e6 / dt, 1) for c, o in zip(cur, old))
+                busy[d["id"]] = cur != old
+            v["disks"][d["id"]] = rates
+
+        v["net"] = []
+        for key, label in (("NET_TOTAL", "Total"), ("NET_TAILSCALE", "Tailscale")):
+            cur = net.get(iface.get(key))
+            if cur is None:
+                continue
+            old = prev["net"].get(iface[key]) if prev else None
+            rates = (None, None)
+            if old and dt > 0 and cur[0] >= old[0] and cur[1] >= old[1]:
+                rates = tuple(round((c - o) * 8 / 1e6 / dt, 1) for c, o in zip(cur, old))
+            v["net"].append({"label": label, "down_mbit": rates[0], "up_mbit": rates[1]})
+
+        hdds = [{"asleep": (self.disk_state.get(d["id"]) or {}).get("asleep"),
+                 "busy": busy.get(d["id"], False)} for d in s["disks"] if d["kind"] == "hdd"]
+        power = estimate_power(s, cpu_w, v["gpu"], hdds)
+        v["power"] = None if power is None else int(round(power))
+        if power is not None and dt > 0:
+            day = datetime.date.fromtimestamp(self.wall()).isoformat()
+            self.energy.add(power, dt, day)
+        self.prev = {"now": now, "cpu": cpu, "rapl": rapl, "stats": stats, "net": net}
+
+    def medium(self, now):
+        s = self.s
+        self.disk_state = {d["id"]: read_disk(d["dev"]) for d in s["disks"]}
+        rows = []
+        for f in s["filesystems"]:
+            row = {"path": f["path"], "label": f["label"], "free_pct": None, "free_b": None,
+                   "size_b": None, "level": "ok"}
+            got = read_free(f["path"])
+            if got and got[1] > 0:
+                row["free_b"], row["size_b"] = got
+                row["free_pct"] = int(round(100 * got[0] / got[1]))
+                row["level"] = level(row["free_pct"], num(s, "FREE_WARN"), num(s, "FREE_CRIT"),
+                                     below=True)
+            rows.append(row)
+        self.filesystems = rows
+        self.containers = read_containers()
+
+    def state_path(self, name):
+        return os.path.join(self.state_dir, name)
+
+    def read_state_json(self, name):
+        try:
+            return json.loads(read_file(self.state_path(name)))
+        except (TypeError, ValueError):
+            return None
+
+    def slow(self, now):
+        s, wall = self.s, self.wall()
+        saved = self.read_state_json("units")
+        saved = saved if isinstance(saved, dict) else {}
+        for key, setting, default in (("backup", "BACKUP_UNIT", "server-backup.service"),
+                                      ("disk_health", "DISK_HEALTH_UNIT", "disk-health.service")):
+            new = read_unit_result(s.get(setting, default))
+            old = saved.get(key)
+            if new and (not old or new["at"] > old.get("at", 0)):
+                saved[key] = old = new
+            self.units[key] = old
+        try:
+            write_text(self.state_path("units"), json.dumps(saved))
+        except OSError:
+            pass
+        self.reboot = read_reboot_required()
+        if self.reboot:
+            self.reboot["level"] = "warn" if self.reboot["required"] else "ok"
+        sd = self.read_state_json("last-shutdown")
+        sd = sd if isinstance(sd, dict) else {}
+        sd = {"clean": sd.get("clean"), "at": sd.get("at"), "down_s": sd.get("down_s")}
+        recent = sd["at"] is not None and wall - sd["at"] <= num(s, "UNCLEAN_SHOW_DAYS") * 86400
+        sd["level"] = "warn" if sd["clean"] is False and recent else "ok"
+        self.shutdown = sd
+        self.save_state()
+
+    def save_state(self):
+        try:
+            self.energy.save()
+            write_text(self.state_path("alive"), f"{int(self.wall())}\n")
+        except OSError:
+            pass
+
+    def stop(self):
+        self.save_state()
+
+    def unit_row(self, key, warn_h, crit_h):
+        """backup / disk_health: result, time and level (crit_h None: never crit by age)."""
+        u = self.units.get(key)
+        if not u:
+            return {"at": None, "result": None, "level": "crit" if crit_h else "warn"}
+        age_h = (self.wall() - u["at"]) / 3600
+        if u["result"] != "success" or (crit_h and age_h > crit_h):
+            lvl = "crit"
+        else:
+            lvl = level(age_h, warn=warn_h)
+        return {"at": u["at"], "result": u["result"], "level": lvl}
+
+    def snapshot(self, now):
+        s, v = self.s, self.v
+        snap = {"version": VERSION, "updated": int(self.wall()), "worst": None, "counts": None}
+        if not v:
+            v = {"disks": {}, "net": [], "fans": []}
+        snap["system"] = {"uptime_s": None if v.get("uptime") is None else int(v["uptime"]),
+                          "shutdown": self.shutdown, "reboot": self.reboot}
+        snap["power"] = {"now_w": v.get("power")}
+        snap["power"].update(self.energy.totals(datetime.date.fromtimestamp(self.wall())))
+
+        def temp(value, kind):
+            value = None if value is None else int(round(value))
+            return {"v": value, "level": level(value, num(s, kind + "_WARN"), num(s, kind + "_CRIT"))}
+
+        load = v.get("cpu_load")
+        load_v = None if load is None else int(round(load))
+        load_level = "warn" if v.get("high_for_s", 0) >= num(s, "CPU_LOAD_WARN_AFTER_S") and \
+            load is not None and load >= num(s, "CPU_LOAD_WARN") else "ok"
+        gpu = v.get("gpu") or {}
+        hardware = [
+            {"id": "cpu", "label": "CPU", "kind": "cpu", "temp_c": temp(v.get("cpu_temp"), "CPU_TEMP"),
+             "load_pct": {"v": load_v, "level": load_level, "high_for_s": v.get("high_for_s", 0)}},
+            {"id": "gpu", "label": "GPU", "kind": "gpu", "temp_c": temp(gpu.get("temp_c"), "GPU_TEMP"),
+             "load_pct": {"v": gpu.get("load_pct"), "level": "ok"}},
+        ]
+        for d in s["disks"]:
+            state = self.disk_state.get(d["id"]) or {}
+            degrees = state.get("temp_c")
+            prefix = "SSD_TEMP" if d["kind"] == "ssd" else "HDD_TEMP"
+            read, write = v["disks"].get(d["id"], (None, None))
+            hardware.append({"id": d["id"], "label": d["label"], "kind": d["kind"],
+                             "asleep": state.get("asleep"),
+                             "temp_c": None if degrees is None else temp(degrees, prefix),
+                             "read_mbs": read, "write_mbs": write})
+        snap["hardware"] = hardware
+        snap["fans"] = v["fans"]
+        snap["memory"] = self.memory(v.get("mem"))
+        snap["network"] = v["net"]
+        snap["filesystems"] = self.filesystems
+        snap["backup"] = self.unit_row("backup", num(s, "BACKUP_WARN_H"), num(s, "BACKUP_CRIT_H"))
+        snap["disk_health"] = self.unit_row("disk_health", num(s, "DISK_HEALTH_WARN_H"), None)
+        snap["containers"] = self.containers
+        snap["worst"], snap["counts"] = worst_and_counts(snap)
+        return snap
+
+    def memory(self, mem):
+        if not mem:
+            return {"ram": None, "swap": None}
+
+        def part(total, used, prefix):
+            pct = int(round(100 * used / total)) if total else 0
+            return {"used_pct": pct, "used_b": used, "total_b": total,
+                    "level": level(pct, num(self.s, prefix + "_WARN"), num(self.s, prefix + "_CRIT"))}
+
+        return {"ram": part(mem["MemTotal"], mem["MemTotal"] - mem["MemAvailable"], "RAM"),
+                "swap": part(mem["SwapTotal"], mem["SwapTotal"] - mem["SwapFree"], "SWAP")}
+
+
+def write_atomic(path, data):
+    """Write to a temporary file in the same folder, then rename: Caddy never serves half a file."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, separators=(",", ":"))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def run(settings):
+    c = Collector(settings)
+
+    def on_term(signum, frame):
+        c.stop()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
+    os.makedirs(os.path.dirname(OUTPUT), exist_ok=True)
+    fast, medium, slow = (int(num(settings, k)) for k in ("FAST_S", "MEDIUM_S", "SLOW_S"))
+    next_medium = next_slow = 0.0
+    while True:
+        now = time.monotonic()
+        c.fast(now)
+        if now >= next_medium:
+            c.medium(now)
+            next_medium = now + medium
+        if now >= next_slow:
+            c.slow(now)
+            next_slow = now + slow
+        write_atomic(OUTPUT, c.snapshot(now))
+        time.sleep(max(0.5, fast - (time.monotonic() - now)))
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "run"
+    if cmd == "mark-boot":
+        return mark_boot(STATE)
+    if cmd == "mark-clean":
+        return mark_clean(STATE)
+    if cmd not in ("once", "run"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    settings = load_settings()
+    if cmd == "once":
+        c = Collector(settings)
+        now = time.monotonic()
+        c.slow(now)
+        c.medium(now)
+        c.fast(now)
+        time.sleep(1)               # a second round, so loads and rates aren't null
+        now = time.monotonic()
+        c.fast(now)
+        json.dump(c.snapshot(now), sys.stdout, indent=2)
+        print()
+        return 0
+    return run(settings)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

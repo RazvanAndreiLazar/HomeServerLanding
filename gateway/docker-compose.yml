@@ -15,6 +15,7 @@ services:
     volumes:
       - ./caddy:/etc/caddy:ro          # Caddyfile + routes/*.caddy
       - ../web:/srv/web:ro             # landing page, login page, shared assets
+      - /run/server-status:/srv/server-status:ro   # the sidebar's JSON (server-status/, routes/server-status.caddy)
       - caddy_data:/data
     depends_on:
       - authelia
