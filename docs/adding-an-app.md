@@ -9,6 +9,9 @@ There are two ways to publish an app. Choose by how the app handles login.
 | Fits | Apps without their own login, or that accept `Remote-User` headers; must work under a sub-path | Apps with OIDC support, mobile apps, apps that need the root path |
 | Example | File Browser | Immich |
 
+An app with its own login but no OIDC support (TripJournal) also gets its own address: do steps 1
+and 7 of B and skip the Authelia steps (2-6). People then have a separate account in that app.
+
 Every app also gets an entry in `web/apps.json` and, ideally, a folder `apps/<app>/README.md`
 with its own setup notes (see [Immich](../apps/immich/README.md)).
 

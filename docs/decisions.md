@@ -8,6 +8,8 @@
   terminated by `tailscale serve`, so Caddy speaks plain HTTP on `127.0.0.1:8080`.
 - **Apps with their own login get their own address** (Tailscale Service, direct to the app)
   and log in via OIDC. Apps without a login go on a path of the main address behind `forward_auth`.
+- **TripJournal without single sign-on, for now.** It has its own login and no OIDC support, so it
+  gets its own address but no Authelia client. Add one once TripJournal supports OIDC.
 - **Custom login page.** Authelia 4.39 can't load custom CSS, so `web/login` replaces its portal
   page for a consistent look. Caddy serves it at `/auth/`, so Authelia's redirects (with `rd`
   and OIDC flow parameters) land on it unchanged. The browser calls `/auth/api/firstfactor`

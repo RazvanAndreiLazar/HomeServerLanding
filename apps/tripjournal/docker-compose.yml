@@ -1,0 +1,47 @@
+# apps/tripjournal/docker-compose.yml
+# TripJournal (trips on a map, with photos from Immich): the app + PostgreSQL with PostGIS.
+# Has its own login; no single sign-on. Machine-specific values come from .env in this folder
+# (see .env.example).
+
+name: tripjournal                             # development (the TripJournal repository) uses "tripjournal-dev"
+
+services:
+  db:
+    image: ghcr.io/razvanandreilazar/tripjournal-db:${TRIPJOURNAL_TAG:?set TRIPJOURNAL_TAG in .env}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    volumes:
+      # PostgreSQL 18 images keep their data below /var/lib/postgresql, not in .../data.
+      - ${DB_DATA_LOCATION:?set DB_DATA_LOCATION in .env}:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    shm_size: 128mb                           # Docker's 64 MB is too small for parallel queries
+
+  app:
+    image: ghcr.io/razvanandreilazar/tripjournal:${TRIPJOURNAL_TAG}   # same version as db
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8780:8080"                 # only the server itself; tailscale serve forwards here
+    env_file: .env
+    environment:
+      DB_HOST: db
+      DB_NAME: ${POSTGRES_DB}
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - default                               # reaches db
+      - immich                                # reaches immich-server
+
+networks:
+  immich:
+    name: immich_default                      # the network of apps/immich; Immich must have been started once
+    external: true

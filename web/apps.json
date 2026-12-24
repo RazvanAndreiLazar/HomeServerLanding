@@ -60,6 +60,13 @@
     "lanUrl": "http://{lan}:8096"
   },
   {
+    "id": "tripjournal",
+    "name": "TripJournal",
+    "icon": "🗺️",
+    "description": "Trips on a map",
+    "url": "https://tripjournal.{tailnet}"
+  },
+  {
     "id": "rustdesk",
     "name": "RustDesk",
     "icon": "🖥️",

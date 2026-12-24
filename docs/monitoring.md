@@ -47,6 +47,7 @@ single slow answer doesn't wake anyone.
 | Authelia | HTTP(s) - Keyword | `https://<SERVER_NAME>/auth/api/health` | `OK` |
 | Immich | HTTP(s) - Keyword | `https://<IMMICH_HOST>/api/server/ping` | `pong` |
 | OpenCloud | HTTP(s) - Keyword | `https://<OPENCLOUD_HOST>/status.php` | `"installed":true` |
+| TripJournal | HTTP(s) | `https://tripjournal.<tailnet>.ts.net/health/ready` | `503` while it starts or migrates its database |
 | Beszel | HTTP(s) - Keyword | `https://<BESZEL_HOST>/ping` | `OK` (oauth2-proxy's health check; no login needed) |
 
 For each of them, under Advanced, tick **Certificate Expiry Notification**. `tailscale serve`
@@ -72,6 +73,8 @@ the container monitors below for that app.
 | Immich server | `immich_server` |
 | Immich database | `immich_postgres` |
 | OpenCloud | `opencloud-opencloud-1` |
+| TripJournal | `tripjournal-app-1` |
+| TripJournal database | `tripjournal-db-1` |
 | Beszel hub | `beszel-beszel-1` |
 | Beszel agent | `beszel-beszel-agent-1` |
 
