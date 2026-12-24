@@ -10,6 +10,9 @@
   and log in via OIDC. Apps without a login go on a path of the main address behind `forward_auth`.
 - **TripJournal without single sign-on, for now.** It has its own login and no OIDC support, so it
   gets its own address but no Authelia client. Add one once TripJournal supports OIDC.
+- **Printer app on its own address, without a login.** An exception to the rule above: the app doesn't
+  work under a path, so `forward_auth` on the main address isn't possible without changing it. Every
+  device in the tailnet can scan and print, as every device on the home network already could.
 - **Custom login page.** Authelia 4.39 can't load custom CSS, so `web/login` replaces its portal
   page for a consistent look. Caddy serves it at `/auth/`, so Authelia's redirects (with `rd`
   and OIDC flow parameters) land on it unchanged. The browser calls `/auth/api/firstfactor`

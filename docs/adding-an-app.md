@@ -11,6 +11,8 @@ There are two ways to publish an app. Choose by how the app handles login.
 
 An app with its own login but no OIDC support (TripJournal) also gets its own address: do steps 1
 and 7 of B and skip the Authelia steps (2-6). People then have a separate account in that app.
+The [printer app](../apps/printer/README.md) is published the same way but has no login at all, so every
+device in the tailnet can use it. Do that only for apps where this is acceptable.
 
 Every app also gets an entry in `web/apps.json` and, ideally, a folder `apps/<app>/README.md`
 with its own setup notes (see [Immich](../apps/immich/README.md)).

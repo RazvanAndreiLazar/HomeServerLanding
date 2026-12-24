@@ -89,6 +89,7 @@ Most apps create the account on the person's first login through Authelia. A few
 | Immich | Auto register is off, so the login fails with "OAuth authentication failed" until an admin creates their Immich user: Administration → Users → Create user, with **exactly the email from `users_database.yml`**. Their first "Log in with home account" then links it by email ([README](../apps/immich/README.md#5-link-each-account)). |
 | Beszel (admins only) | Create a Beszel user with the same email ([README](../apps/beszel/README.md)). |
 | TripJournal | Not connected to Authelia. They sign up in TripJournal with an API key from their Immich account, so set up Immich first; sign-up must be open (`ALLOW_REGISTRATION`) ([README](../apps/tripjournal/README.md#4-create-the-accounts)). |
+| Printer | Nothing. It has no accounts: any device in the tailnet can use it ([README](../apps/printer/README.md)). |
 | Kuma, AdGuard, code-server (admins only) | Nothing beyond the `admins` group. |
 
 ## Changing a password

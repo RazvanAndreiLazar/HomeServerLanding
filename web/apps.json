@@ -67,6 +67,13 @@
     "url": "https://tripjournal.{tailnet}"
   },
   {
+    "id": "printer",
+    "name": "Printer",
+    "icon": "🖨️",
+    "description": "Scan and print documents",
+    "url": "https://printer.{tailnet}"
+  },
+  {
     "id": "rustdesk",
     "name": "RustDesk",
     "icon": "🖥️",

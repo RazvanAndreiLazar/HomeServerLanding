@@ -2,7 +2,7 @@
 
 Entry point for a home server reachable only inside a Tailscale tailnet. Family members log in
 once and reach the landing page and every app with the same account (except TripJournal, which has
-its own login for now). Guests see the landing page without logging in.
+its own login for now, and the printer app, which has none). Guests see the landing page without logging in.
 
 ```
 device (in tailnet)
@@ -60,4 +60,5 @@ Not committed, created on the server: `gateway/.env`, `gateway/authelia/secrets/
   [Uptime Kuma](apps/kuma/README.md), [Beszel](apps/beszel/README.md),
   [AdGuard Home](apps/adguard/README.md), [code-server](apps/code-server/README.md),
   [Vaultwarden](apps/vaultwarden/README.md), [Jellyfin](apps/jellyfin/README.md),
-  [RustDesk](apps/rustdesk/README.md), [TripJournal](apps/tripjournal/README.md)
+  [RustDesk](apps/rustdesk/README.md), [TripJournal](apps/tripjournal/README.md),
+  [Printer](apps/printer/README.md)
